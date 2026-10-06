@@ -19,6 +19,12 @@
 //! Shin, H., et al. (2021). "χ-separation: Magnetic susceptibility source separation
 //! toward iron and myelin mapping in the brain." NeuroImage, 240:118371.
 
+/// The three maps every separation method returns, in the crate's standard order:
+/// `(chi_pos, chi_neg, chi_total)` in ppm, where `chi_pos >= 0`, `chi_neg <= 0`, and
+/// `chi_total` is their sum. Named because the bare triple is otherwise indistinguishable
+/// from any other three volumes at a call site.
+pub type ChiSepMaps = (Vec<f64>, Vec<f64>, Vec<f64>);
+
 pub mod chi_sep_ilsqr;
 pub mod chi_sep_medi;
 pub mod decompose;
