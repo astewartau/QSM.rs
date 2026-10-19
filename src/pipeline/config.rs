@@ -772,7 +772,17 @@ pub struct SeparationConfig {
     pub decompose: DecomposeParams,
     /// `b0` overridden from scan metadata; `se_echo_times` supplies the SE echoes.
     pub hc_chisep: HcChisepParams,
+    /// Sliding-window patch `(x, y, z)` for the deep-learning separations, SUSEP-Net and
+    /// χ-sepnet. `None` runs each as its authors do: SUSEP-Net on the whole volume, χ-sepnet in
+    /// 192×192×128 patches. Neither fits a 32-bit (WASM) heap on a whole-head scan, nor
+    /// χ-sepnet's patch on any input, since every volume is padded to at least one patch: such a
+    /// host passes [`SEPARATION_WASM_PATCH`]. SUSEP-Net needs multiples of 8, χ-sepnet of 16.
+    pub net_patch: Option<(usize, usize, usize)>,
 }
+
+/// A separation-network patch ([`SeparationConfig::net_patch`]) that fits a 32-bit (WASM) heap
+/// for both SUSEP-Net and χ-sepnet.
+pub const SEPARATION_WASM_PATCH: (usize, usize, usize) = (128, 128, 64);
 
 impl Default for SeparationConfig {
     fn default() -> Self {
@@ -784,6 +794,7 @@ impl Default for SeparationConfig {
             wavesep: WaveSepParams::default(),
             decompose: DecomposeParams::default(),
             hc_chisep: HcChisepParams::default(),
+            net_patch: None,
         }
     }
 }

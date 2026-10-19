@@ -132,18 +132,38 @@ pub fn run_separation(
         }
         SeparationAlgorithm::SusepNet => {
             let r2prime = need(inputs.r2prime, "r2prime")?;
-            run_susep_net(inputs.local_field_ppm, inputs.qsm, r2prime, mask, &grid)?
+            let patch = net_patch(config.net_patch, 8, "SUSEP-Net")?;
+            run_susep_net(inputs.local_field_ppm, inputs.qsm, r2prime, mask, &grid, patch, progress)?
         }
         SeparationAlgorithm::ChiSepNet => {
             let r2prime = need(inputs.r2prime, "r2prime")?;
-            run_chi_sepnet(inputs.local_field_ppm, inputs.qsm, r2prime, mask, &grid)?
+            let patch = net_patch(config.net_patch, 16, "χ-sepnet")?;
+            run_chi_sepnet(inputs.local_field_ppm, inputs.qsm, r2prime, mask, &grid, patch)?
         }
     };
 
     Ok(SeparationResult { chi_pos, chi_neg, chi_total })
 }
 
-/// Source the SUSEP-Net weights and run inference (requires the `onnx` feature).
+/// [`SeparationConfig::net_patch`], refused unless every dimension is a positive multiple of
+/// `multiple` (the network's pooling), which the network functions would otherwise panic on.
+fn net_patch(
+    patch: Option<(usize, usize, usize)>,
+    multiple: usize,
+    network: &str,
+) -> Result<Option<(usize, usize, usize)>, PipelineError> {
+    if let Some((x, y, z)) = patch {
+        if [x, y, z].iter().any(|&d| d == 0 || d % multiple != 0) {
+            return Err(PipelineError::InvalidConfig(format!(
+                "{network} patch {x}×{y}×{z}: each dimension must be a positive multiple of {multiple}"
+            )));
+        }
+    }
+    Ok(patch)
+}
+
+/// Source the SUSEP-Net weights and run inference (requires the `onnx` feature). `patch: None`
+/// runs the whole volume.
 #[cfg(feature = "onnx")]
 fn run_susep_net(
     local_field_ppm: &[f64],
@@ -151,6 +171,8 @@ fn run_susep_net(
     r2prime: &[f64],
     mask: &[u8],
     grid: &crate::Grid,
+    patch: Option<(usize, usize, usize)>,
+    progress: &mut dyn FnMut(usize, usize),
 ) -> Result<crate::separation::ChiSepMaps, PipelineError> {
     let spec = crate::models::find_model("susep-net")
         .ok_or_else(|| PipelineError::InvalidConfig("susep-net not in model registry".into()))?;
@@ -158,8 +180,8 @@ fn run_susep_net(
     crate::separation::susep_net(
         local_field_ppm, qsm, r2prime, mask, grid, &bytes,
         &crate::separation::SusepNetNorm::default(),
-        &crate::separation::SusepNetParams::default(),
-        |_, _| {},
+        &crate::separation::SusepNetParams { patch },
+        progress,
     )
     .map_err(|e| PipelineError::AlgorithmError(e.to_string()))
 }
@@ -171,13 +193,16 @@ fn run_susep_net(
     _r2prime: &[f64],
     _mask: &[u8],
     _grid: &crate::Grid,
+    _patch: Option<(usize, usize, usize)>,
+    _progress: &mut dyn FnMut(usize, usize),
 ) -> Result<crate::separation::ChiSepMaps, PipelineError> {
     Err(PipelineError::InvalidConfig(
         "SUSEP-Net requires building qsm-core with the 'onnx' feature".into(),
     ))
 }
 
-/// Source the χ-sepnet weights and run inference (requires the `onnx` feature).
+/// Source the χ-sepnet weights and run inference (requires the `onnx` feature). `patch: None`
+/// runs the authors' patch.
 #[cfg(feature = "onnx")]
 fn run_chi_sepnet(
     local_field_ppm: &[f64],
@@ -185,12 +210,14 @@ fn run_chi_sepnet(
     r2prime: &[f64],
     mask: &[u8],
     grid: &crate::Grid,
+    patch: Option<(usize, usize, usize)>,
 ) -> Result<crate::separation::ChiSepMaps, PipelineError> {
     let bytes = crate::models::primary_weight("chi-sepnet").map_err(PipelineError::InvalidConfig)?;
+    let params = patch.map_or_else(Default::default, |patch| crate::separation::ChiSepNetParams { patch });
     crate::separation::chisepnet(
         local_field_ppm, qsm, r2prime, mask, grid, &bytes,
         &crate::separation::ChiSepNetNorm::default(),
-        &crate::separation::ChiSepNetParams::default(),
+        &params,
     )
     .map_err(|e| PipelineError::AlgorithmError(e.to_string()))
 }
@@ -202,6 +229,7 @@ fn run_chi_sepnet(
     _r2prime: &[f64],
     _mask: &[u8],
     _grid: &crate::Grid,
+    _patch: Option<(usize, usize, usize)>,
 ) -> Result<crate::separation::ChiSepMaps, PipelineError> {
     Err(PipelineError::InvalidConfig(
         "χ-sepnet requires building qsm-core with the 'onnx' feature".into(),
@@ -439,5 +467,25 @@ mod tests {
         inputs.r2prime = Some(&r2prime);
         inputs.magnitude_rss = Some(&qsm);
         assert!(invalid(run(inputs, &m4, SeparationAlgorithm::ChiSepIlsqr)));
+    }
+
+    /// A patch the network's pooling cannot take is a config error, not the network's panic.
+    #[test]
+    fn net_patch_must_fit_the_pooling() {
+        assert!(net_patch(None, 16, "net").unwrap().is_none());
+        assert_eq!(net_patch(Some((32, 48, 16)), 16, "net").unwrap(), Some((32, 48, 16)));
+        for bad in [(24, 32, 32), (32, 0, 32), (32, 32, 8)] {
+            let err = net_patch(Some(bad), 16, "χ-sepnet").unwrap_err().to_string();
+            assert!(err.contains("χ-sepnet") && err.contains("multiple of 16"), "{err}");
+        }
+        assert!(net_patch(Some((8, 16, 24)), 8, "SUSEP-Net").is_ok());
+    }
+
+    /// The pipeline's WASM patch is the one each network module documents as fitting.
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn separation_wasm_patch_matches_the_networks() {
+        assert_eq!(SEPARATION_WASM_PATCH, crate::separation::chisepnet::WASM_PATCH);
+        assert_eq!(SEPARATION_WASM_PATCH, crate::separation::susep_net::WASM_PATCH);
     }
 }
