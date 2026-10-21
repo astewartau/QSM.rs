@@ -146,6 +146,7 @@ Methods marked † need the `onnx` feature and model weights.
 | **B0 weighted average** | Weighted average of unwrapped phase / TE over echoes; weights by phase SNR, phase variance, magnitude, TE, uniform, or an assumed T2* decay (`calculate_b0_weighted`, `B0WeightType`) | — |
 | **Linear fit** | Magnitude-weighted least-squares fit of phase against TE, with optional phase offset and reliability mask (`multi_echo_linear_fit`) | — |
 | **Robust echo combination** | Robust-loss multi-echo field fit with per-echo outlier scores (`multi_echo_robust_fit`, `B0EstimationMethod::RobustFit`) | Biondetti, E., et al. (2022). *Magnetic Resonance in Medicine*. [PMC9545116](https://pmc.ncbi.nlm.nih.gov/articles/PMC9545116/) |
+| **Complex fit (MEDI)** | Magnitude-weighted Gauss-Newton fit of the complex echoes, giving the wrapped field per echo spacing and its noise map, then spatial unwrapping (`fit_ppm_complex`, `B0EstimationMethod::ComplexFit`); port of MEDI's `Fit_ppm_complex.m` | Liu, T., et al. (2013). "Nonlinear formulation of the magnetic field to source relationship for robust quantitative susceptibility mapping." *Magnetic Resonance in Medicine*, 69(2):467-476. [DOI](https://doi.org/10.1002/mrm.24272) |
 
 ### Phase Unwrapping
 
