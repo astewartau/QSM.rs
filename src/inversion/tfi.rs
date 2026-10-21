@@ -37,12 +37,13 @@
 //! converted with `2π·CF·delta_TE·1e-6` first and back at the end, as `MEDI_L1.m` does. The
 //! result depends on this scale, so `b0` and `te` are scan parameters filled from metadata.
 //!
-//! # Data weight
-//! `m` is `Mask./N_std` normalised to mean 1 in the mask, where `N_std` is the noise standard
-//! deviation of the field. MEDI's pipeline takes it from the multi-echo field fit
-//! (`Fit_ppm_complex.m`); [`fit_ppm_complex_noise`](crate::utils::fit_ppm_complex_noise)
-//! computes the same map from the echo magnitudes. With `None` the noise is uniform and `m` is
-//! the mask.
+//! # Magnitude and data weight
+//! As for [`medi`](super::medi): given the echo magnitudes ([`MediMagnitude::Echoes`]), the edge
+//! mask uses their root sum of squares (`iMag = sqrt(sum(abs(iField).^2,4))`) and the data weight
+//! `m = Mask./N_std` (mean 1 in the mask) uses `Fit_ppm_complex.m`'s noise map
+//! ([`fit_ppm_complex_noise`](crate::utils::fit_ppm_complex_noise)), as MEDI's pipeline makes
+//! them. Given only a combined magnitude ([`MediMagnitude::Combined`]) there is no noise map:
+//! the data weight is the mask, and a warning is printed.
 //!
 //! Reference:
 //! Liu, Z., Kee, Y., Zhou, D., Wang, Y., Spincemaille, P. (2017). "Preconditioned total field
@@ -56,7 +57,7 @@ use crate::fft::Fft3dWorkspace;
 use crate::kernels::dipole::dipole_kernel;
 use crate::Grid;
 
-use super::medi::{bdiv, cgsolve, dataterm_mask, dconv, fgrad, gradient_mask};
+use super::medi::{bdiv, cgsolve, dataterm_mask, dconv, fgrad, gradient_mask, MediMagnitude};
 
 /// TFI parameters (2024 `MEDI_L1.m` / `parse_QSM_input.m` defaults; `P_B` and the linear data
 /// term from Liu et al. 2017)
@@ -115,8 +116,7 @@ impl Default for TfiParams {
 /// # Arguments
 /// * `total_field` - Total field in ppm, before background removal (nx * ny * nz)
 /// * `mask` - Binary mask (nx * ny * nz), 1 = brain: `P = 1` and the data are fitted here
-/// * `magnitude` - Magnitude image, for the edge mask
-/// * `n_std` - Noise standard deviation of the field, for the data weight; `None` for uniform
+/// * `magnitude` - Echo magnitudes, or a combined magnitude (see module docs)
 /// * `grid` - Volume grid (dimensions and voxel sizes)
 /// * `bdir` - B0 field direction
 /// * `params` - TFI parameters, including field strength and echo spacing
@@ -124,8 +124,39 @@ impl Default for TfiParams {
 ///
 /// # Returns
 /// Susceptibility `P·y` in ppm, zero outside the mask
-#[allow(clippy::too_many_arguments)]
 pub fn tfi(
+    total_field: &[f64],
+    mask: &[u8],
+    magnitude: MediMagnitude,
+    grid: &Grid,
+    bdir: (f64, f64, f64),
+    params: &TfiParams,
+    progress: impl FnMut(usize, usize),
+) -> Vec<f64> {
+    let n = grid.n_total();
+    // iMag = sqrt(sum(abs(iField).^2,4)); [~, N_std] = Fit_ppm_complex(iField)
+    let (imag, n_std) = match magnitude {
+        MediMagnitude::Echoes(m, n_echoes) => {
+            assert_eq!(m.len(), n * n_echoes, "magnitude is not n_echoes volumes");
+            let imag = (0..n)
+                .map(|i| (0..n_echoes).map(|e| m[i + n * e].powi(2)).sum::<f64>().sqrt())
+                .collect();
+            (imag, Some(crate::utils::fit_ppm_complex_noise(m, n_echoes)))
+        }
+        MediMagnitude::Combined(m) => {
+            eprintln!(
+                "warning: TFI was given a combined magnitude, not the echo magnitudes, so it has \
+                 no noise map (Fit_ppm_complex N_std) and weights the data uniformly"
+            );
+            (m.to_vec(), None)
+        }
+    };
+    tfi_l1(total_field, mask, &imag, n_std.as_deref(), grid, bdir, params, progress)
+}
+
+/// `MEDI_L1.m` with the preconditioner, on an `iMag` and an optional `N_std` (uniform when `None`)
+#[allow(clippy::too_many_arguments)]
+fn tfi_l1(
     total_field: &[f64],
     mask: &[u8],
     magnitude: &[f64],
@@ -327,7 +358,7 @@ mod tests {
         let grid = Grid::new(n, n, n, 1.0, 1.0, 1.0);
         let mask = cube_mask(n, 2, 6);
         let mag: Vec<f64> = (0..n * n * n).map(|i| 1.0 + (i % 5) as f64).collect();
-        let chi = tfi(&vec![0.0; n * n * n], &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &small(), |_, _| {});
+        let chi = tfi_l1(&vec![0.0; n * n * n], &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &small(), |_, _| {});
         assert!(chi.iter().all(|v| v.abs() < 1e-12));
     }
 
@@ -340,7 +371,7 @@ mod tests {
         let mag: Vec<f64> = (0..n * n * n).map(|i| 1.0 + (i % 5) as f64).collect();
         for linear in [false, true] {
             let p = TfiParams { linear, ..small() };
-            let chi = tfi(&field, &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &p, |_, _| {});
+            let chi = tfi_l1(&field, &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &p, |_, _| {});
             assert!(chi.iter().any(|&v| v != 0.0));
             for i in 0..chi.len() {
                 assert!(chi[i].is_finite());
@@ -360,9 +391,31 @@ mod tests {
         let mask = cube_mask(n, 2, 6);
         let field: Vec<f64> = (0..n * n * n).map(|i| 0.05 * ((i % 7) as f64 - 3.0)).collect();
         let mag: Vec<f64> = (0..n * n * n).map(|i| 1.0 + (i % 5) as f64).collect();
-        let a = tfi(&field, &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &small(), |_, _| {});
+        let a = tfi_l1(&field, &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &small(), |_, _| {});
         let p7 = TfiParams { b0: 7.0, ..small() };
-        let b = tfi(&field, &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &p7, |_, _| {});
+        let b = tfi_l1(&field, &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &p7, |_, _| {});
         assert_ne!(a, b);
+    }
+
+    /// Echo magnitudes give the RSS edge mask and the Fit_ppm_complex noise map; a combined
+    /// magnitude gives a uniform data weight.
+    #[test]
+    fn echo_magnitudes_give_rss_and_the_fit_noise() {
+        let n = 8;
+        let nt = n * n * n;
+        let grid = Grid::new(n, n, n, 1.0, 1.0, 1.0);
+        let mask = cube_mask(n, 2, 6);
+        let field: Vec<f64> = (0..nt).map(|i| 0.01 * ((i % 7) as f64 - 3.0)).collect();
+        let mag: Vec<f64> = (0..nt).map(|i| 1.0 + (i % 5) as f64).collect();
+        let echoes: Vec<f64> = mag.iter().copied().chain(mag.iter().map(|v| 0.5 * v + (v % 2.0))).collect();
+        let p = small();
+        let a = tfi(&field, &mask, MediMagnitude::Echoes(&echoes, 2), &grid, (0.0, 0.0, 1.0), &p, |_, _| {});
+        let rss: Vec<f64> = (0..nt).map(|i| (echoes[i].powi(2) + echoes[i + nt].powi(2)).sqrt()).collect();
+        let n_std = crate::utils::fit_ppm_complex_noise(&echoes, 2);
+        let b = tfi_l1(&field, &mask, &rss, Some(&n_std), &grid, (0.0, 0.0, 1.0), &p, |_, _| {});
+        assert_eq!(a, b);
+        let c = tfi(&field, &mask, MediMagnitude::Combined(&mag), &grid, (0.0, 0.0, 1.0), &p, |_, _| {});
+        let d = tfi_l1(&field, &mask, &mag, None, &grid, (0.0, 0.0, 1.0), &p, |_, _| {});
+        assert_eq!(c, d);
     }
 }

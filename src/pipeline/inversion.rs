@@ -33,8 +33,8 @@ use super::config::*;
 ///   (total field)
 /// * `metadata` - Scan metadata
 /// * `config` - Inversion configuration
-/// * `magnitude` - Combined magnitude image (needed for MEDI edge weighting; MEDI also takes
-///   the echo magnitudes stacked, echo slowest, for its noise map)
+/// * `magnitude` - Combined magnitude image (needed for MEDI and TFI edge weighting; both also
+///   take the echo magnitudes stacked, echo slowest, for their noise map)
 /// * `progress` - Progress callback (current_iter, max_iter)
 ///
 /// # Returns
@@ -129,8 +129,9 @@ pub fn run_dipole_inversion(
             // TFI is single-step: `field_ppm` is the TOTAL field and `mask` the brain mask
             // (InversionConfig::input). Like MEDI it takes ppm and converts to radians over the
             // echo spacing itself (TE(2) - TE(1), or TE for one echo); field strength and echo
-            // spacing come from metadata. The magnitude is required (edge mask); there is no
-            // noise map here, so the data weight is uniform.
+            // spacing come from metadata. The magnitude is required (edge mask); as for MEDI, the
+            // echo magnitudes also give the Fit_ppm_complex noise map, and a combined magnitude
+            // gives a uniform data weight (with a warning).
             let te = &metadata.echo_times;
             let delta_te = match te.len() {
                 0 => config.tfi.te,
@@ -145,7 +146,18 @@ pub fn run_dipole_inversion(
             let mag = magnitude.ok_or_else(|| {
                 PipelineError::InvalidInput("TFI needs the magnitude image".to_string())
             })?;
-            crate::inversion::tfi(field_ppm, mask, mag, None, &grid, bdir, &params, progress)
+            let n_echoes = te.len().max(1);
+            let mag = if mag.len() == n_voxels * n_echoes {
+                crate::inversion::MediMagnitude::Echoes(mag, n_echoes)
+            } else if mag.len() == n_voxels {
+                crate::inversion::MediMagnitude::Combined(mag)
+            } else {
+                return Err(PipelineError::InvalidInput(format!(
+                    "TFI magnitude has {} values: expected {} (combined) or {} ({} echoes)",
+                    mag.len(), n_voxels, n_voxels * n_echoes, n_echoes,
+                )));
+            };
+            crate::inversion::tfi(field_ppm, mask, mag, &grid, bdir, &params, progress)
         }
         InversionAlgorithm::Ilsqr => {
             config.ilsqr.validate().map_err(PipelineError::InvalidConfig)?;
@@ -1043,13 +1055,16 @@ mod tests {
         assert_eq!(config.input(2), InversionInput::TotalField);
         let tfi = crate::inversion::TfiParams { max_iter: 2, cg_max_iter: 5, ..config.tfi.clone() };
         let config = InversionConfig { tfi: tfi.clone(), ..config };
-        let via_stage = run_dipole_inversion(&field, &mask, &meta, &config, Some(&mag), &mut |_, _| {}).unwrap();
         let params = crate::inversion::TfiParams { b0: 7.0, te: 0.006, ..tfi };
-        let direct = crate::inversion::tfi(
-            &field, &mask, &mag, None, &meta.grid(), meta.b0_direction, &params, |_, _| {},
-        );
-        assert_eq!(via_stage, direct);
-        assert!(via_stage.iter().all(|v| v.is_finite()));
+        use crate::inversion::MediMagnitude::{Combined, Echoes};
+        let echoes: Vec<f64> = (0..3 * n).map(|i| 1.0 + ((i * 5) % 9) as f64).collect();
+        for (given, expected) in [(&mag[..], Combined(&mag)), (&echoes[..], Echoes(&echoes, 3))] {
+            let via_stage = run_dipole_inversion(&field, &mask, &meta, &config, Some(given), &mut |_, _| {}).unwrap();
+            let direct = crate::inversion::tfi(&field, &mask, expected, &meta.grid(), meta.b0_direction, &params, |_, _| {});
+            assert_eq!(via_stage, direct);
+            assert!(via_stage.iter().all(|v| v.is_finite()));
+        }
+        assert!(run_dipole_inversion(&field, &mask, &meta, &config, Some(&mag[..n - 1]), &mut |_, _| {}).is_err());
         assert!(run_dipole_inversion(&field, &mask, &meta, &config, None, &mut |_, _| {}).is_err());
     }
 

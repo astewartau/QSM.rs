@@ -63,7 +63,7 @@
 //!
 //! The double-precision helpers below are shared with [`tfi`](super::tfi), which is `MEDI_L1.m`
 //! run with a preconditioner. The single-precision helpers at the end of this file
-//! (`MediWorkspace`, `gradient_mask_f32`, the periodic gradients, ...) are not used by `medi`.
+//! (`gradient_mask_f32`, the periodic gradients, ...) are not used by `medi`.
 //! They follow the MEDI variant in the chi-separation toolbox and are shared by the
 //! chi-separation solvers.
 

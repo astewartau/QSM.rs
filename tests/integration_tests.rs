@@ -712,11 +712,11 @@ fn test_combined_tfi() {
     let delta_te = if te.len() > 1 { te[1] - te[0] } else { te[0] };
     let params = TfiParams { b0: data.field_strength, te: delta_te, ..TfiParams::default() };
     let grid = Grid::new(nx, ny, nz, vsx, vsy, vsz);
+    let echoes: Vec<f64> = data.mag_echoes.concat();
     let (result, elapsed) = run_timed!("TFI", inversion::tfi(
         &data.fieldmap,          // TOTAL field (before background removal)
         &data.mask,
-        &data.mag_echoes[0],
-        None,
+        MediMagnitude::Echoes(&echoes, data.mag_echoes.len()),
         &grid,
         data.b0_dir,
         &params,
