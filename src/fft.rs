@@ -2,34 +2,48 @@
 //!
 //! Provides 3D FFT/IFFT operations compatible with NumPy's FFT conventions.
 //! Uses Fortran (column-major) order indexing to match NIfTI convention.
+//!
+//! # Same bits whatever the threading
+//!
+//! Every 3-D transform here is [`transform_3d`]: three passes of batched 1-D rustfft calls on
+//! a fixed set of tasks (row runs, then blocks of [`COL_BLOCK`] columns). With the `parallel`
+//! feature the tasks run on rayon threads; without it (WASM hosts) they run in order on one
+//! thread. The tasks, and so the rustfft calls, are the same either way, which is what makes
+//! the output independent of the build and the thread count, bitwise.
+//!
+//! It has to be the same *calls*, not only the same transforms: rustfft's output for one
+//! transform can depend on where it sits in a batch. On aarch64, rustfft 6.4's NEON f32
+//! butterflies hold two complex f32 per vector and, given a batch, compute transforms in pairs
+//! (`perform_parallel_fft_contiguous`) with a different operation order from the single
+//! transform that ends an odd batch (`perform_fft_contiguous`); e.g. the length-5 butterfly's
+//! single form uses fused multiply-adds and the paired form separate multiplies and adds
+//! (`src/neon/neon_butterflies.rs`, `NeonF32Butterfly5`). A column transformed alone and the
+//! same column transformed as part of a block then differ in the last bits. (x86's AVX f32
+//! planner happens not to do this, so the difference showed only on arm64:
+//! neurodesk/neurocontainers#3998.)
 
-use num_complex::{Complex32, Complex64};
-#[cfg(feature = "parallel")]
-use num_complex::Complex;
-#[cfg(feature = "parallel")]
-use rustfft::FftNum;
-use rustfft::{Fft, FftPlanner, FftDirection};
+use num_complex::{Complex, Complex32, Complex64};
+use rustfft::{Fft, FftDirection, FftNum, FftPlanner};
 use std::f64::consts::PI;
 use std::sync::Arc;
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+/// Whether the public transforms run their tasks on rayon threads.
+const THREADED: bool = cfg!(feature = "parallel");
+
 /// Wrapper to send a raw mutable pointer across threads.
 /// Stores as usize to avoid auto-trait issues with raw pointers.
 /// Safety: caller must guarantee non-overlapping access patterns.
-#[cfg(feature = "parallel")]
 #[derive(Clone, Copy)]
 struct SendPtr {
     ptr: usize,
     len: usize,
 }
-#[cfg(feature = "parallel")]
 unsafe impl Send for SendPtr {}
-#[cfg(feature = "parallel")]
 unsafe impl Sync for SendPtr {}
 
-#[cfg(feature = "parallel")]
 #[allow(clippy::mut_from_ref)]
 impl SendPtr {
     fn new<T>(data: &mut [T]) -> Self {
@@ -40,6 +54,26 @@ impl SendPtr {
     // Each (k, i) or (j, i) pair accesses a unique strided column of the 3D array.
     unsafe fn as_slice<T>(&self) -> &mut [T] {
         std::slice::from_raw_parts_mut(self.ptr as *mut T, self.len)
+    }
+}
+
+/// Runs `task(state, t)` for every `t` in `0..n`: on rayon threads, each with its own `init()`
+/// state, when `threaded` and the `parallel` feature is on; otherwise in order on this thread.
+fn for_each_task<S>(
+    n: usize,
+    threaded: bool,
+    init: impl Fn() -> S + Send + Sync,
+    task: impl Fn(&mut S, usize) + Send + Sync,
+) {
+    #[cfg(feature = "parallel")]
+    if threaded {
+        (0..n).into_par_iter().for_each_init(init, task);
+        return;
+    }
+    let _ = threaded;
+    let mut state = init();
+    for t in 0..n {
+        task(&mut state, t);
     }
 }
 
@@ -65,7 +99,7 @@ pub struct FftOpts<'a> {
     pub post: Option<&'a [f64]>,
 }
 
-/// FFT workspace that caches plans and scratch buffers for reuse
+/// FFT workspace that caches the plans for reuse
 pub struct Fft3dWorkspace {
     nx: usize,
     ny: usize,
@@ -79,12 +113,6 @@ pub struct Fft3dWorkspace {
     ifft_x: Arc<dyn Fft<f64>>,
     ifft_y: Arc<dyn Fft<f64>>,
     ifft_z: Arc<dyn Fft<f64>>,
-    // Scratch buffers
-    scratch_x: Vec<Complex64>,
-    scratch_y: Vec<Complex64>,
-    scratch_z: Vec<Complex64>,
-    buffer_y: Vec<Complex64>,
-    buffer_z: Vec<Complex64>,
 }
 
 impl Fft3dWorkspace {
@@ -100,80 +128,20 @@ impl Fft3dWorkspace {
         let ifft_y = planner.plan_fft(ny, FftDirection::Inverse);
         let ifft_z = planner.plan_fft(nz, FftDirection::Inverse);
 
-        let scratch_x = vec![Complex64::new(0.0, 0.0); fft_x.get_inplace_scratch_len().max(ifft_x.get_inplace_scratch_len())];
-        let scratch_y = vec![Complex64::new(0.0, 0.0); fft_y.get_inplace_scratch_len().max(ifft_y.get_inplace_scratch_len())];
-        let scratch_z = vec![Complex64::new(0.0, 0.0); fft_z.get_inplace_scratch_len().max(ifft_z.get_inplace_scratch_len())];
-
         Self {
             nx, ny, nz,
             n_total: nx * ny * nz,
             fft_x, fft_y, fft_z,
             ifft_x, ifft_y, ifft_z,
-            scratch_x, scratch_y, scratch_z,
-            buffer_y: vec![Complex64::new(0.0, 0.0); ny],
-            buffer_z: vec![Complex64::new(0.0, 0.0); nz],
         }
     }
 
     /// In-place forward 3D FFT.
     ///
-    /// With the `parallel` feature the transform is parallelised across the
-    /// outer axis with rayon (reusing per-thread scratch); otherwise it runs
-    /// sequentially reusing the workspace's pre-allocated scratch. Both paths
-    /// are numerically identical.
+    /// Runs on rayon threads under the `parallel` feature, on this thread otherwise; both give
+    /// the same bits (see the module docs).
     pub fn fft3d(&mut self, data: &mut [Complex64]) {
-        #[cfg(feature = "parallel")]
-        { self.fft3d_par(data); }
-        #[cfg(not(feature = "parallel"))]
-        { self.fft3d_seq(data); }
-    }
-
-    /// Sequential forward 3D FFT (reuses pre-allocated scratch).
-    #[allow(dead_code)]
-    fn fft3d_seq(&mut self, data: &mut [Complex64]) {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-
-        // Transform along x-axis (sequential — workspace reuses pre-allocated scratch)
-        for k in 0..nz {
-            for j in 0..ny {
-                let start = idx3d(0, j, k, nx, ny);
-                self.fft_x.process_with_scratch(&mut data[start..start + nx], &mut self.scratch_x);
-            }
-        }
-
-        // Transform along y-axis
-        for k in 0..nz {
-            for i in 0..nx {
-                for j in 0..ny {
-                    self.buffer_y[j] = data[idx3d(i, j, k, nx, ny)];
-                }
-                self.fft_y.process_with_scratch(&mut self.buffer_y, &mut self.scratch_y);
-                for j in 0..ny {
-                    data[idx3d(i, j, k, nx, ny)] = self.buffer_y[j];
-                }
-            }
-        }
-
-        // Transform along z-axis
-        for j in 0..ny {
-            for i in 0..nx {
-                for k in 0..nz {
-                    self.buffer_z[k] = data[idx3d(i, j, k, nx, ny)];
-                }
-                self.fft_z.process_with_scratch(&mut self.buffer_z, &mut self.scratch_z);
-                for k in 0..nz {
-                    data[idx3d(i, j, k, nx, ny)] = self.buffer_z[k];
-                }
-            }
-        }
-    }
-
-    /// Parallel forward 3D FFT (rayon; one task per outer slab, per-thread scratch).
-    #[cfg(feature = "parallel")]
-    fn fft3d_par(&mut self, data: &mut [Complex64]) {
-        let full = [0..self.nx, 0..self.ny, 0..self.nz];
-        let pass = Pass { scale: None, post: None, load: None, support: full.clone(), needed: full };
-        transform_3d_par(data, self.nx, self.ny, self.nz, &self.fft_x, &self.fft_y, &self.fft_z, &pass);
+        self.transform(data, false, &FftOpts::default(), THREADED);
     }
 
     /// Forward 3D FFT with pruning and fused elementwise steps (see [`FftOpts`]):
@@ -182,99 +150,47 @@ impl Fft3dWorkspace {
     /// same values as [`Self::fft3d`]'s, so the computed entries equal the plain transform of the
     /// masked input followed by the multiplication, bitwise (up to the sign of zeros).
     pub fn fft3d_with(&mut self, data: &mut [Complex64], opts: &FftOpts) {
-        self.transform_with(data, false, opts);
+        self.transform(data, false, opts, THREADED);
     }
 
     /// Inverse 3D FFT (with normalization) with pruning and fused elementwise steps; see
     /// [`Self::fft3d_with`]. `post` multiplies after the 1/N.
     pub fn ifft3d_with(&mut self, data: &mut [Complex64], opts: &FftOpts) {
-        self.transform_with(data, true, opts);
+        self.transform(data, true, opts, THREADED);
     }
 
-    fn transform_with(&mut self, data: &mut [Complex64], inverse: bool, opts: &FftOpts) {
-        let full: Box3 = [0..self.nx, 0..self.ny, 0..self.nz];
-        let support = opts.support.unwrap_or(&full);
-        let needed = opts.needed.unwrap_or(&full);
-        #[cfg(feature = "parallel")]
-        {
-            let (px, py, pz) = if inverse {
-                (&self.ifft_x, &self.ifft_y, &self.ifft_z)
-            } else {
-                (&self.fft_x, &self.fft_y, &self.fft_z)
-            };
-            let pass = Pass {
-                scale: inverse.then_some(self.n_total as f64),
-                post: opts.post,
-                load: opts.load,
-                support: support.clone(),
-                needed: needed.clone(),
-            };
-            transform_3d_par(data, self.nx, self.ny, self.nz, px, py, pz, &pass);
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            seq_prepare(data, self.nx, self.ny, opts.load, (support != &full).then_some(support));
-            if inverse { self.ifft3d_seq(data) } else { self.fft3d_seq(data) }
-            if let Some(post) = opts.post {
-                data.iter_mut().zip(post).for_each(|(z, &p)| *z *= p);
-            }
-            let _ = needed;
-        }
-    }
-
-    /// In-place inverse 3D FFT (with normalization).
-    ///
-    /// Parallel under the `parallel` feature, sequential otherwise; both are
-    /// numerically identical.
+    /// In-place inverse 3D FFT (with normalization); threaded as [`Self::fft3d`].
     pub fn ifft3d(&mut self, data: &mut [Complex64]) {
-        #[cfg(feature = "parallel")]
-        { self.ifft3d_par(data); }
-        #[cfg(not(feature = "parallel"))]
-        { self.ifft3d_seq(data); }
+        self.transform(data, true, &FftOpts::default(), THREADED);
     }
 
-    /// Sequential inverse 3D FFT (reuses pre-allocated scratch).
-    #[allow(dead_code)]
+    /// The forward transform on this thread, whatever the features (the tests' reference).
+    #[cfg(all(test, feature = "parallel"))]
+    fn fft3d_seq(&mut self, data: &mut [Complex64]) {
+        self.transform(data, false, &FftOpts::default(), false);
+    }
+
+    /// The inverse transform on this thread, whatever the features (the tests' reference).
+    #[cfg(all(test, feature = "parallel"))]
     fn ifft3d_seq(&mut self, data: &mut [Complex64]) {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        let n_total = self.n_total as f64;
-
-        // Transform along x-axis (sequential — workspace reuses pre-allocated scratch)
-        for k in 0..nz {
-            for j in 0..ny {
-                let start = idx3d(0, j, k, nx, ny);
-                self.ifft_x.process_with_scratch(&mut data[start..start + nx], &mut self.scratch_x);
-            }
-        }
-
-        // Transform along y-axis
-        for k in 0..nz {
-            for i in 0..nx {
-                for j in 0..ny { self.buffer_y[j] = data[idx3d(i, j, k, nx, ny)]; }
-                self.ifft_y.process_with_scratch(&mut self.buffer_y, &mut self.scratch_y);
-                for j in 0..ny { data[idx3d(i, j, k, nx, ny)] = self.buffer_y[j]; }
-            }
-        }
-
-        // Transform along z-axis
-        for j in 0..ny {
-            for i in 0..nx {
-                for k in 0..nz { self.buffer_z[k] = data[idx3d(i, j, k, nx, ny)]; }
-                self.ifft_z.process_with_scratch(&mut self.buffer_z, &mut self.scratch_z);
-                for k in 0..nz { data[idx3d(i, j, k, nx, ny)] = self.buffer_z[k]; }
-            }
-        }
-
-        // Normalize
-        for val in data.iter_mut() { *val /= n_total; }
+        self.transform(data, true, &FftOpts::default(), false);
     }
 
-    /// Parallel inverse 3D FFT (rayon; one task per outer slab, per-thread scratch).
-    #[cfg(feature = "parallel")]
-    fn ifft3d_par(&mut self, data: &mut [Complex64]) {
-        let full = [0..self.nx, 0..self.ny, 0..self.nz];
-        let pass = Pass { scale: Some(self.n_total as f64), post: None, load: None, support: full.clone(), needed: full };
-        transform_3d_par(data, self.nx, self.ny, self.nz, &self.ifft_x, &self.ifft_y, &self.ifft_z, &pass);
+    fn transform(&mut self, data: &mut [Complex64], inverse: bool, opts: &FftOpts, threaded: bool) {
+        let full: Box3 = [0..self.nx, 0..self.ny, 0..self.nz];
+        let (px, py, pz) = if inverse {
+            (&self.ifft_x, &self.ifft_y, &self.ifft_z)
+        } else {
+            (&self.fft_x, &self.fft_y, &self.fft_z)
+        };
+        let pass = Pass {
+            scale: inverse.then_some(self.n_total as f64),
+            post: opts.post,
+            load: opts.load,
+            support: opts.support.unwrap_or(&full).clone(),
+            needed: opts.needed.unwrap_or(&full).clone(),
+        };
+        transform_3d(data, self.nx, self.ny, self.nz, px, py, pz, &pass, threaded);
     }
 
     /// Apply dipole convolution in-place: out = real(ifft(D * fft(x)))
@@ -328,12 +244,6 @@ pub struct Fft3dWorkspaceF32 {
     ifft_x: Arc<dyn Fft<f32>>,
     ifft_y: Arc<dyn Fft<f32>>,
     ifft_z: Arc<dyn Fft<f32>>,
-    // Scratch buffers
-    scratch_x: Vec<Complex32>,
-    scratch_y: Vec<Complex32>,
-    scratch_z: Vec<Complex32>,
-    buffer_y: Vec<Complex32>,
-    buffer_z: Vec<Complex32>,
 }
 
 impl Fft3dWorkspaceF32 {
@@ -349,165 +259,79 @@ impl Fft3dWorkspaceF32 {
         let ifft_y = planner.plan_fft(ny, FftDirection::Inverse);
         let ifft_z = planner.plan_fft(nz, FftDirection::Inverse);
 
-        let scratch_x = vec![Complex32::new(0.0, 0.0); fft_x.get_inplace_scratch_len().max(ifft_x.get_inplace_scratch_len())];
-        let scratch_y = vec![Complex32::new(0.0, 0.0); fft_y.get_inplace_scratch_len().max(ifft_y.get_inplace_scratch_len())];
-        let scratch_z = vec![Complex32::new(0.0, 0.0); fft_z.get_inplace_scratch_len().max(ifft_z.get_inplace_scratch_len())];
-
         Self {
             nx, ny, nz,
             n_total: nx * ny * nz,
             fft_x, fft_y, fft_z,
             ifft_x, ifft_y, ifft_z,
-            scratch_x, scratch_y, scratch_z,
-            buffer_y: vec![Complex32::new(0.0, 0.0); ny],
-            buffer_z: vec![Complex32::new(0.0, 0.0); nz],
         }
     }
 
     /// In-place forward 3D FFT.
     ///
-    /// With the `parallel` feature the transform runs on rayon threads (the shared
-    /// `transform_3d_par`), otherwise sequentially on the workspace's scratch. Each 1-D
-    /// transform is the same rustfft call on the same values either way, so both paths give
-    /// the same bits.
+    /// Runs on rayon threads under the `parallel` feature, on this thread otherwise; both give
+    /// the same bits (see the module docs).
     pub fn fft3d(&mut self, data: &mut [Complex32]) {
-        #[cfg(feature = "parallel")]
-        {
-            let full = [0..self.nx, 0..self.ny, 0..self.nz];
-            let pass = Pass { scale: None, post: None, load: None, support: full.clone(), needed: full };
-            transform_3d_par(data, self.nx, self.ny, self.nz, &self.fft_x, &self.fft_y, &self.fft_z, &pass);
-        }
-        #[cfg(not(feature = "parallel"))]
-        self.fft3d_seq(data);
+        self.transform(data, false, THREADED);
     }
 
-    /// Sequential forward 3D FFT (reuses pre-allocated scratch).
-    #[allow(dead_code)]
-    fn fft3d_seq(&mut self, data: &mut [Complex32]) {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-
-        // Transform along x-axis
-        for k in 0..nz {
-            for j in 0..ny {
-                let start = idx3d(0, j, k, nx, ny);
-                self.fft_x.process_with_scratch(&mut data[start..start + nx], &mut self.scratch_x);
-            }
-        }
-
-        // Transform along y-axis
-        for k in 0..nz {
-            for i in 0..nx {
-                for j in 0..ny {
-                    self.buffer_y[j] = data[idx3d(i, j, k, nx, ny)];
-                }
-                self.fft_y.process_with_scratch(&mut self.buffer_y, &mut self.scratch_y);
-                for j in 0..ny {
-                    data[idx3d(i, j, k, nx, ny)] = self.buffer_y[j];
-                }
-            }
-        }
-
-        // Transform along z-axis
-        for j in 0..ny {
-            for i in 0..nx {
-                for k in 0..nz {
-                    self.buffer_z[k] = data[idx3d(i, j, k, nx, ny)];
-                }
-                self.fft_z.process_with_scratch(&mut self.buffer_z, &mut self.scratch_z);
-                for k in 0..nz {
-                    data[idx3d(i, j, k, nx, ny)] = self.buffer_z[k];
-                }
-            }
-        }
-    }
-
-    /// In-place inverse 3D FFT (with normalization); parallel under the `parallel` feature,
-    /// with the same bits as the sequential path (see [`Self::fft3d`]).
+    /// In-place inverse 3D FFT (with normalization); threaded as [`Self::fft3d`].
     pub fn ifft3d(&mut self, data: &mut [Complex32]) {
-        #[cfg(feature = "parallel")]
-        {
-            let full = [0..self.nx, 0..self.ny, 0..self.nz];
-            let pass = Pass { scale: Some(self.n_total as f32), post: None, load: None, support: full.clone(), needed: full };
-            transform_3d_par(data, self.nx, self.ny, self.nz, &self.ifft_x, &self.ifft_y, &self.ifft_z, &pass);
-        }
-        #[cfg(not(feature = "parallel"))]
-        self.ifft3d_seq(data);
+        self.transform(data, true, THREADED);
     }
 
-    /// Sequential inverse 3D FFT (reuses pre-allocated scratch).
-    #[allow(dead_code)]
+    /// The forward transform on this thread, whatever the features (the tests' reference).
+    #[cfg(all(test, feature = "parallel"))]
+    fn fft3d_seq(&mut self, data: &mut [Complex32]) {
+        self.transform(data, false, false);
+    }
+
+    /// The inverse transform on this thread, whatever the features (the tests' reference).
+    #[cfg(all(test, feature = "parallel"))]
     fn ifft3d_seq(&mut self, data: &mut [Complex32]) {
+        self.transform(data, true, false);
+    }
+
+    fn transform(&mut self, data: &mut [Complex32], inverse: bool, threaded: bool) {
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        let n_total = self.n_total as f32;
-
-        // Transform along x-axis
-        for k in 0..nz {
-            for j in 0..ny {
-                let start = idx3d(0, j, k, nx, ny);
-                self.ifft_x.process_with_scratch(&mut data[start..start + nx], &mut self.scratch_x);
-            }
-        }
-
-        // Transform along y-axis
-        for k in 0..nz {
-            for i in 0..nx {
-                for j in 0..ny {
-                    self.buffer_y[j] = data[idx3d(i, j, k, nx, ny)];
-                }
-                self.ifft_y.process_with_scratch(&mut self.buffer_y, &mut self.scratch_y);
-                for j in 0..ny {
-                    data[idx3d(i, j, k, nx, ny)] = self.buffer_y[j];
-                }
-            }
-        }
-
-        // Transform along z-axis
-        for j in 0..ny {
-            for i in 0..nx {
-                for k in 0..nz {
-                    self.buffer_z[k] = data[idx3d(i, j, k, nx, ny)];
-                }
-                self.ifft_z.process_with_scratch(&mut self.buffer_z, &mut self.scratch_z);
-                for k in 0..nz {
-                    data[idx3d(i, j, k, nx, ny)] = self.buffer_z[k];
-                }
-            }
-        }
-
-        // Normalize
-        for val in data.iter_mut() {
-            *val /= n_total;
-        }
+        let full = [0..nx, 0..ny, 0..nz];
+        let (px, py, pz) = if inverse {
+            (&self.ifft_x, &self.ifft_y, &self.ifft_z)
+        } else {
+            (&self.fft_x, &self.fft_y, &self.fft_z)
+        };
+        let pass = Pass { scale: inverse.then_some(self.n_total as f32), post: None, load: None, support: full.clone(), needed: full };
+        transform_3d(data, nx, ny, nz, px, py, pz, &pass, threaded);
     }
 
     /// Apply dipole convolution in-place: out = real(ifft(D * fft(x)))
     ///
-    /// Any real kernel works (e.g. D² for D applied twice). Under `parallel` the real-to-complex
-    /// load is fused into the forward transform's first pass and the kernel multiply into its
-    /// last, and the steps run on rayon threads; every value is computed with the same
-    /// operations as the sequential path, so the output bits are the same.
+    /// Any real kernel works (e.g. D² for D applied twice). The real-to-complex load is fused
+    /// into the forward transform's first pass and the kernel multiply into its last; every
+    /// value is computed with the same operations as the separate steps, so the output bits are
+    /// the same.
     #[inline]
     pub fn apply_dipole_inplace(&mut self, x: &[f32], d_kernel: &[f32], out: &mut [f32], complex_buf: &mut [Complex32]) {
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let full = [0..nx, 0..ny, 0..nz];
+        let load = |l: usize, row: &mut [Complex32]| {
+            for (c, &r) in row.iter_mut().zip(&x[l..]) {
+                *c = Complex32::new(r, 0.0);
+            }
+        };
+        let fwd = Pass { scale: None, post: Some(d_kernel), load: Some(&load), support: full.clone(), needed: full.clone() };
+        transform_3d(complex_buf, nx, ny, nz, &self.fft_x, &self.fft_y, &self.fft_z, &fwd, THREADED);
+        let inv = Pass { scale: Some(self.n_total as f32), post: None, load: None, support: full.clone(), needed: full };
+        transform_3d(complex_buf, nx, ny, nz, &self.ifft_x, &self.ifft_y, &self.ifft_z, &inv, THREADED);
         #[cfg(feature = "parallel")]
-        {
-            let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-            let full = [0..nx, 0..ny, 0..nz];
-            let load = |l: usize, row: &mut [Complex32]| {
-                for (c, &r) in row.iter_mut().zip(&x[l..]) {
-                    *c = Complex32::new(r, 0.0);
-                }
-            };
-            let fwd = Pass { scale: None, post: Some(d_kernel), load: Some(&load), support: full.clone(), needed: full.clone() };
-            transform_3d_par(complex_buf, nx, ny, nz, &self.fft_x, &self.fft_y, &self.fft_z, &fwd);
-            let inv = Pass { scale: Some(self.n_total as f32), post: None, load: None, support: full.clone(), needed: full };
-            transform_3d_par(complex_buf, nx, ny, nz, &self.ifft_x, &self.ifft_y, &self.ifft_z, &inv);
-            out.par_iter_mut().zip(complex_buf.par_iter()).for_each(|(o, c)| *o = c.re);
-        }
+        out.par_iter_mut().zip(complex_buf.par_iter()).for_each(|(o, c)| *o = c.re);
         #[cfg(not(feature = "parallel"))]
-        self.apply_dipole_seq(x, d_kernel, out, complex_buf);
+        out.iter_mut().zip(complex_buf.iter()).for_each(|(o, c)| *o = c.re);
     }
 
-    #[allow(dead_code)]
+    /// [`Self::apply_dipole_inplace`] as separate, unfused steps on this thread (the tests'
+    /// reference).
+    #[cfg(all(test, feature = "parallel"))]
     fn apply_dipole_seq(&mut self, x: &[f32], d_kernel: &[f32], out: &mut [f32], complex_buf: &mut [Complex32]) {
         // Copy real to complex buffer
         for (c, &r) in complex_buf.iter_mut().zip(x.iter()) {
@@ -538,37 +362,15 @@ pub fn fft3d(data: &mut [Complex64], nx: usize, ny: usize, nz: usize) {
     Fft3dWorkspace::new(nx, ny, nz).fft3d(data);
 }
 
-/// Sequential builds' version of the first-pass work of [`transform_3d_par`]: load the rows
-/// and zero the input outside the support.
-#[cfg(not(feature = "parallel"))]
-fn seq_prepare(data: &mut [Complex64], nx: usize, ny: usize, load: Option<RowLoader>, support: Option<&Box3>) {
-    if let Some(load) = load {
-        for (r, row) in data.chunks_mut(nx).enumerate() {
-            load(r * nx, row);
-        }
-    }
-    if let Some(s) = support {
-        for (l, z) in data.iter_mut().enumerate() {
-            let (i, j, k) = (l % nx, (l / nx) % ny, l / (nx * ny));
-            if !(s[0].contains(&i) && s[1].contains(&j) && s[2].contains(&k)) {
-                *z = Complex64::new(0.0, 0.0);
-            }
-        }
-    }
-}
-
-/// Columns gathered per strided (y/z) transform in [`transform_3d_par`]: adjacent x
-/// positions, so each gather/scatter touches `COL_BLOCK` contiguous elements (whole cache
-/// lines) instead of one, and rustfft runs the block as one batch of `COL_BLOCK` transforms.
-#[cfg(feature = "parallel")]
+/// Columns gathered per strided (y/z) transform in [`transform_3d`]: adjacent x positions, so
+/// each gather/scatter touches `COL_BLOCK` contiguous elements (whole cache lines) instead of
+/// one, and rustfft runs the block as one batch of `COL_BLOCK` transforms.
 const COL_BLOCK: usize = 16;
 
 /// [`RowLoader`] for either precision
-#[cfg(feature = "parallel")]
 type RowLoaderOf<'a, T> = &'a (dyn Fn(usize, &mut [Complex<T>]) + Sync);
 
-/// What a [`transform_3d_par`] call computes besides the three passes of 1-D transforms.
-#[cfg(feature = "parallel")]
+/// What a [`transform_3d`] call computes besides the three passes of 1-D transforms.
 struct Pass<'a, T: FftNum> {
     /// divide by this in the last pass's write-back (the inverse transform's N)
     scale: Option<T>,
@@ -582,33 +384,37 @@ struct Pass<'a, T: FftNum> {
     needed: Box3,
 }
 
-/// Shared parallel 3-axis transform (rayon) used by the workspace methods.
+/// The 3-axis transform behind every workspace method, on rayon threads when `threaded`
+/// (see [`for_each_task`]).
 ///
-/// Applies the given per-axis FFT plans in place (x, then y, then z). Each 1-D transform is
-/// the same rustfft call on the same data as a column-by-column loop, so the result does not
-/// depend on the blocking or the thread count (bitwise).
-/// - x: runs of contiguous rows, one rustfft batch per task;
+/// Applies the given per-axis FFT plans in place (x, then y, then z), as a fixed set of tasks
+/// that depends only on the grid and the boxes, never on `threaded` or the thread count:
+/// - x: runs of contiguous rows (~64 KiB of f64 rows), one rustfft batch per task;
 /// - y and z: one task per (plane, block of [`COL_BLOCK`] adjacent x columns), gathered into
 ///   a per-thread buffer, transformed as one batch and scattered back.
+///
+/// Each task's rustfft call sees the same values whichever thread runs it, so the output is
+/// the same bits either way. A column-by-column loop would not be: see the module docs.
 ///
 /// Pruning: with input support S and needed output box R, the x pass transforms the rows with
 /// (j, k) in S (zeroing their entries with i outside S), the y pass the columns with i in R and
 /// k in S (reading zeros for j outside S, writing back j in R), the z pass the columns with
 /// (i, j) in R (reading zeros for k outside S, writing back k in R). Lines left out are zero on
 /// input or not needed on output. `scale` and `post` are applied in the z pass's write-back.
-#[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
-fn transform_3d_par<T: FftNum>(
+fn transform_3d<T: FftNum>(
     data: &mut [Complex<T>],
     nx: usize, ny: usize, nz: usize,
     plan_x: &Arc<dyn Fft<T>>,
     plan_y: &Arc<dyn Fft<T>>,
     plan_z: &Arc<dyn Fft<T>>,
     pass: &Pass<T>,
+    threaded: bool,
 ) {
     let nxy = nx * ny;
     let zero = Complex::new(T::zero(), T::zero());
     let (s, r) = (&pass.support, &pass.needed);
+    let data_send = SendPtr::new(data);
 
     // x-axis: contiguous rows of length nx, ~64 KiB of rows per task.
     {
@@ -625,32 +431,33 @@ fn transform_3d_par<T: FftNum>(
         };
         let prep_any = pass.load.is_some() || !s0_full;
         if s[1].len() == ny && s[2].len() == nz {
-            let rows = (4096 / nx.max(1)).clamp(1, ny * nz);
-            data.par_chunks_mut(nx * rows).enumerate().for_each_init(
-                || vec![zero; slen],
-                |scratch, (c, run)| {
-                    if prep_any {
-                        for (q, row) in run.chunks_mut(nx).enumerate() {
-                            prep((c * rows + q) * nx, row);
-                        }
+            let n_rows = ny * nz;
+            let rows = (4096 / nx.max(1)).clamp(1, n_rows);
+            for_each_task(n_rows.div_ceil(rows), threaded, || vec![zero; slen], |scratch, c| {
+                // SAFETY: distinct c → disjoint runs of rows.
+                let slice = unsafe { data_send.as_slice::<Complex<T>>() };
+                let run = &mut slice[c * rows * nx..((c + 1) * rows).min(n_rows) * nx];
+                if prep_any {
+                    for (q, row) in run.chunks_mut(nx).enumerate() {
+                        prep((c * rows + q) * nx, row);
                     }
-                    plan_x.process_with_scratch(run, scratch)
-                },
-            );
+                }
+                plan_x.process_with_scratch(run, scratch)
+            });
         } else if !s[1].is_empty() {
             let (j0, j1) = (s[1].start, s[1].end);
-            data.par_chunks_mut(nxy).enumerate().filter(|(k, _)| s[2].contains(k)).for_each_init(
-                || vec![zero; slen],
-                |scratch, (k, plane)| {
-                    let run = &mut plane[j0 * nx..j1 * nx];
-                    if prep_any {
-                        for (q, row) in run.chunks_mut(nx).enumerate() {
-                            prep(k * nxy + (j0 + q) * nx, row);
-                        }
+            for_each_task(s[2].len(), threaded, || vec![zero; slen], |scratch, t| {
+                let k = s[2].start + t;
+                // SAFETY: distinct k → disjoint z-planes.
+                let slice = unsafe { data_send.as_slice::<Complex<T>>() };
+                let run = &mut slice[k * nxy + j0 * nx..k * nxy + j1 * nx];
+                if prep_any {
+                    for (q, row) in run.chunks_mut(nx).enumerate() {
+                        prep(k * nxy + (j0 + q) * nx, row);
                     }
-                    plan_x.process_with_scratch(run, scratch)
-                },
-            );
+                }
+                plan_x.process_with_scratch(run, scratch)
+            });
         }
     }
 
@@ -659,8 +466,9 @@ fn transform_3d_par<T: FftNum>(
         let (ir, kr) = (&r[0], &s[2]);
         let nb = ir.len().div_ceil(COL_BLOCK);
         let slen = plan_y.get_inplace_scratch_len();
-        let data_send = SendPtr::new(data);
-        (0..kr.len() * nb).into_par_iter().for_each_init(
+        for_each_task(
+            kr.len() * nb,
+            threaded,
             || (vec![zero; COL_BLOCK * ny], vec![zero; slen]),
             |(buffer, scratch), t| {
                 let (k, i0) = (kr.start + t / nb, ir.start + (t % nb) * COL_BLOCK);
@@ -690,8 +498,9 @@ fn transform_3d_par<T: FftNum>(
         let (ir, jr) = (&r[0], &r[1]);
         let nb = ir.len().div_ceil(COL_BLOCK);
         let slen = plan_z.get_inplace_scratch_len();
-        let data_send = SendPtr::new(data);
-        (0..jr.len() * nb).into_par_iter().for_each_init(
+        for_each_task(
+            jr.len() * nb,
+            threaded,
             || (vec![zero; COL_BLOCK * nz], vec![zero; slen]),
             |(buffer, scratch), t| {
                 let (j, i0) = (jr.start + t / nb, ir.start + (t % nb) * COL_BLOCK);
@@ -1308,9 +1117,11 @@ mod tests {
         }
     }
 
-    /// The blocked parallel transforms (batched columns, 1/N folded into the last pass) are
-    /// bitwise identical to the plain column-by-column sequential ones, on sizes that leave a
-    /// partial column block and a single-row x pass.
+    /// The threaded transforms are bitwise identical to the unthreaded ones (the only path of
+    /// builds without `parallel`), with 1/N folded into the last pass, on sizes that leave a
+    /// partial column block and a single-row x pass. (33, 7, 5) is the size that showed the
+    /// NEON pairing on aarch64 (see the module docs). x86 CI cannot see that difference;
+    /// [`threading_does_not_rely_on_batch_invariant_plans`] stands in for it there.
     #[cfg(feature = "parallel")]
     #[test]
     fn test_workspace_parallel_bitwise_equals_sequential() {
@@ -1321,10 +1132,10 @@ mod tests {
             let mut ws = super::Fft3dWorkspace::new(nx, ny, nz);
             let (mut a, mut b) = (input.clone(), input.clone());
             ws.fft3d_seq(&mut a);
-            ws.fft3d_par(&mut b);
+            ws.fft3d(&mut b);
             assert_eq!(a, b, "fft {:?}", (nx, ny, nz));
             ws.ifft3d_seq(&mut a);
-            ws.ifft3d_par(&mut b);
+            ws.ifft3d(&mut b);
             assert_eq!(a, b, "ifft {:?}", (nx, ny, nz));
         }
     }
@@ -1357,6 +1168,87 @@ mod tests {
             ws.apply_dipole_inplace(&x, &k, &mut ob, &mut buf);
             assert_eq!(oa, ob, "apply_dipole {:?}", (nx, ny, nz));
         }
+    }
+
+    /// A plan whose output for a transform depends on its place in a batched call, as that of
+    /// rustfft's NEON f32 butterflies does on aarch64 (see the module docs): the transforms of
+    /// a batch that are processed in pairs come out scaled by 1 + 64 ε, the odd one out not.
+    struct PairedPlan(Arc<dyn Fft<f64>>);
+    impl rustfft::Length for PairedPlan {
+        fn len(&self) -> usize { self.0.len() }
+    }
+    impl rustfft::Direction for PairedPlan {
+        fn fft_direction(&self) -> FftDirection { self.0.fft_direction() }
+    }
+    impl Fft<f64> for PairedPlan {
+        fn process_with_scratch(&self, buffer: &mut [Complex64], scratch: &mut [Complex64]) {
+            self.0.process_with_scratch(buffer, scratch);
+            let n = self.0.len();
+            let paired = buffer.len() / n / 2 * 2;
+            for z in buffer[..paired * n].iter_mut() { *z *= 1.0 + 64.0 * f64::EPSILON; }
+        }
+        fn process_outofplace_with_scratch(&self, _: &mut [Complex64], _: &mut [Complex64], _: &mut [Complex64]) {
+            unimplemented!("not used by transform_3d")
+        }
+        fn process_immutable_with_scratch(&self, _: &[Complex64], _: &mut [Complex64], _: &mut [Complex64]) {
+            unimplemented!("not used by transform_3d")
+        }
+        fn get_inplace_scratch_len(&self) -> usize { self.0.get_inplace_scratch_len() }
+        fn get_outofplace_scratch_len(&self) -> usize { self.0.get_outofplace_scratch_len() }
+        fn get_immutable_scratch_len(&self) -> usize { self.0.get_immutable_scratch_len() }
+    }
+
+    /// The same-bits guarantee rests on the fixed tasks, not on rustfft giving every transform
+    /// in a batch the same bits as alone: with [`PairedPlan`]s, which do not, the threaded and
+    /// unthreaded transforms (and runs on 1 and 3 threads) still agree bitwise, while the same
+    /// transforms done one line at a time do not. This holds on any architecture, so x86 CI
+    /// catches a change that would break the guarantee only on aarch64.
+    #[test]
+    fn threading_does_not_rely_on_batch_invariant_plans() {
+        let (nx, ny, nz) = (33, 7, 5);
+        let mut planner = FftPlanner::<f64>::new();
+        let mut plan = |n| -> Arc<dyn Fft<f64>> { Arc::new(PairedPlan(planner.plan_fft_forward(n))) };
+        let (px, py, pz) = (plan(nx), plan(ny), plan(nz));
+        let full = [0..nx, 0..ny, 0..nz];
+        let pass = Pass { scale: None, post: None, load: None, support: full.clone(), needed: full };
+        let input: Vec<Complex64> = (0..nx * ny * nz)
+            .map(|i| Complex64::new((i as f64 * 0.37).sin(), (i as f64 * 0.71).cos()))
+            .collect();
+        let run = |threaded: bool| {
+            let mut d = input.clone();
+            transform_3d(&mut d, nx, ny, nz, &px, &py, &pz, &pass, threaded);
+            d
+        };
+        let unthreaded = run(false);
+        assert_eq!(unthreaded, run(true));
+        #[cfg(feature = "parallel")]
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            assert_eq!(unthreaded, pool.install(|| run(true)), "{threads} threads");
+        }
+
+        // One line at a time, as the sequential path used to: the plans do make a difference.
+        let mut by_line = input.clone();
+        by_line.chunks_mut(nx).for_each(|row| px.process(row));
+        let mut line = vec![Complex64::new(0.0, 0.0); ny.max(nz)];
+        for k in 0..nz {
+            for i in 0..nx {
+                for j in 0..ny { line[j] = by_line[idx3d(i, j, k, nx, ny)]; }
+                py.process(&mut line[..ny]);
+                for j in 0..ny { by_line[idx3d(i, j, k, nx, ny)] = line[j]; }
+            }
+        }
+        for j in 0..ny {
+            for i in 0..nx {
+                for k in 0..nz { line[k] = by_line[idx3d(i, j, k, nx, ny)]; }
+                pz.process(&mut line[..nz]);
+                for k in 0..nz { by_line[idx3d(i, j, k, nx, ny)] = line[k]; }
+            }
+        }
+        assert_ne!(unthreaded, by_line);
+        let diff: f64 = unthreaded.iter().zip(&by_line).map(|(a, b)| (a - b).norm_sqr()).sum();
+        let norm: f64 = unthreaded.iter().map(|a| a.norm_sqr()).sum();
+        assert!((diff / norm).sqrt() < 1e-12, "the plans differ in the last bits only");
     }
 
     /// `fft3d_with`/`ifft3d_with` equal the plain transforms with the masking, loading and
