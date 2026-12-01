@@ -222,9 +222,9 @@ pub fn apply_mask_ops(
                                 "STI Suite's thresholding needs a non-zero middle slice".into()))?;
                         continue;
                     }
-                    MaskThresholdMethod::Fixed => value.unwrap_or(0.5),
+                    MaskThresholdMethod::Fixed => value.or(MaskThresholdMethod::Fixed.default_value()).unwrap_or_default(),
                     MaskThresholdMethod::Percentile => {
-                        let pct = value.unwrap_or(75.0) / 100.0;
+                        let pct = value.or(MaskThresholdMethod::Percentile.default_value()).unwrap_or_default() / 100.0;
                         let mut sorted: Vec<f64> = input_data.iter()
                             .filter(|v| v.is_finite() && **v > 0.0)
                             .copied().collect();

@@ -411,6 +411,18 @@ impl MaskThresholdMethod {
             Self::StiGui => "sti-gui",
         }
     }
+
+    /// The value a threshold of this method uses when it is given none: 0.5 for `Fixed` (in the
+    /// input's units) and the 75th percentile of the positive voxels for `Percentile`. No
+    /// reference toolbox defines either: they are generic thresholds, and these are the values
+    /// QSMxT has always used. `None` for the methods that take no value.
+    pub const fn default_value(self) -> Option<f64> {
+        match self {
+            Self::Fixed => Some(0.5),
+            Self::Percentile => Some(75.0),
+            Self::Otsu | Self::StiGui => None,
+        }
+    }
 }
 
 /// A single mask operation (generator or refinement)
