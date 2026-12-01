@@ -62,6 +62,22 @@
 //! - `harperella.bg-iharperella` (Suggested, measured): iHARPERELLA in place of HARPERELLA
 //!   ([`harperella`] has the measurements).
 //!
+//! ## The mask rim and multi-echo unwrapping
+//!
+//! Both methods keep the whole mask, rim included. In the dark outer rim of a brain mask,
+//! multi-echo unwrapping is often undetermined: ROMEO's template and individual modes assign
+//! different whole cycles there from the second echo on, and neither fits the echoes better.
+//! V-SHARP's erosion drops most of these voxels, but the Laplacian inversion here carries their
+//! cycle errors into the brain, centimetres away. So the local field from (i)HARPERELLA depends
+//! on the unwrapping settings and on the mask's rim more than V-SHARP's does. Measured on
+//! multi-site travelling-head data (1 Dec 2026), with QSMxT's default whole-rim HARPERELLA:
+//! - ROMEO's individual mode did not agree better between scanners than template mode with
+//!   temporal uncertain unwrapping, and on a phase-quality mask it fails on some scans
+//!   (QSMxT#554). No rule suggests it for these methods.
+//! - iHARPERELLA with the whole rim (`harperella.bg-iharperella`) agreed between scanners
+//!   better than HARPERELLA with any ROMEO mode, and a mask eroded before background removal
+//!   reduced the spread.
+//!
 //! References:
 //! - HARPERELLA: Li, W., Avram, A. V., Wu, B., Xiao, X., Liu, C. (2014). "Integrated
 //!   Laplacian-based phase unwrapping and background phase removal for quantitative
