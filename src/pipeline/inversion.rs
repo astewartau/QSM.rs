@@ -1420,7 +1420,8 @@ mod tests {
     /// field in ppm with the brain mask, the field strength and the echo spacing from metadata,
     /// and refuses to run without a magnitude.
     /// Each method's echo time for the ppm→rad conversion defaults to its reference's choice
-    /// (sources on the parameters).
+    /// (sources on the parameters), except TGV's, a fixed 5 ms reference TE (its module docs,
+    /// *Default weights*; the reference's first echo is `TgvParams::tgvjl`).
     #[test]
     fn echo_time_defaults_are_the_references() {
         use crate::EchoTime::{First, Last, Spacing, Sum};
@@ -1431,7 +1432,8 @@ mod tests {
         assert_eq!(c.whqsm.te, First);
         assert_eq!(c.whqsm.weight, crate::inversion::WhQsmWeight::Flat);
         assert_eq!(c.nltv.te, First);
-        assert_eq!(c.tgv.te, First);
+        assert_eq!(c.tgv.te, crate::EchoTime::Seconds(crate::inversion::tgv::DEFAULT_REFERENCE_TE_S));
+        assert_eq!(crate::inversion::TgvParams::tgvjl().te, First);
         assert_eq!(c.star.te, Sum);
         assert_eq!(c.medi.te, Spacing);
         assert_eq!(c.tfi.te, Spacing);
