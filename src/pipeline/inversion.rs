@@ -881,12 +881,12 @@ pub fn run_iqfm(
 ///
 /// Multi-echo data goes through field mapping first and TGV runs on the field in ppm
 /// ([`TgvInput::FieldPpm`](crate::inversion::TgvInput::FieldPpm)), expressed as phase at the
-/// echo time [`TgvParams::te`](crate::inversion::TgvParams::te) picks (by default the first).
-/// Single-echo data goes in as the wrapped phase with its echo time
+/// echo time [`TgvParams::te`](crate::inversion::TgvParams::te) gives (by default a fixed 5 ms
+/// reference TE). Single-echo data goes in as the wrapped phase with its echo time
 /// ([`TgvInput::WrappedPhase`](crate::inversion::TgvInput::WrappedPhase)), and TGV handles
-/// unwrapping as well. Either way the scan's field strength is passed, α are in the
-/// reference's rad units at that TE and B0, and TGV also does background removal and
-/// inversion. A multi-echo field is defined only in its
+/// unwrapping as well (with a reference TE, α are scaled by TE/reference TE, the same problem).
+/// Either way the scan's field strength is passed, α are in the reference's rad units at the
+/// TE `te` gives and the scan's B0, and TGV also does background removal and inversion. A multi-echo field is defined only in its
 /// [`valid_mask`](super::FieldMappingResult::valid_mask), so TGV runs (and χ is non-zero) there.
 ///
 /// # Returns
@@ -908,7 +908,8 @@ pub fn run_tgv(
     let (bx, by, bz) = metadata.b0_direction;
 
     // The reference (QuantitativeSusceptibilityMappingTGV.jl) takes one echo and its TE; a
-    // multi-echo field map is converted at the echo time tgv_params.te picks.
+    // multi-echo field map is converted at the echo time tgv_params.te gives, and tgv_qsm
+    // interprets α at that TE for a single wrapped echo too.
     let echo_times = &metadata.echo_times;
     let te_s = if phases.len() > 1 {
         tgv_params.te.resolve(echo_times)
@@ -1419,7 +1420,8 @@ mod tests {
     /// field in ppm with the brain mask, the field strength and the echo spacing from metadata,
     /// and refuses to run without a magnitude.
     /// Each method's echo time for the ppm→rad conversion defaults to its reference's choice
-    /// (sources on the parameters).
+    /// (sources on the parameters), except TGV's, a fixed 5 ms reference TE (its module docs,
+    /// *Default weights*; the reference's first echo is `TgvParams::tgvjl`).
     #[test]
     fn echo_time_defaults_are_the_references() {
         use crate::EchoTime::{First, Last, Spacing, Sum};
@@ -1430,7 +1432,8 @@ mod tests {
         assert_eq!(c.whqsm.te, First);
         assert_eq!(c.whqsm.weight, crate::inversion::WhQsmWeight::Flat);
         assert_eq!(c.nltv.te, First);
-        assert_eq!(c.tgv.te, First);
+        assert_eq!(c.tgv.te, crate::EchoTime::Seconds(crate::inversion::tgv::DEFAULT_REFERENCE_TE_S));
+        assert_eq!(crate::inversion::TgvParams::tgvjl().te, First);
         assert_eq!(c.star.te, Sum);
         assert_eq!(c.medi.te, Spacing);
         assert_eq!(c.tfi.te, Spacing);
