@@ -186,9 +186,24 @@
 //! | 0.00265 (the previous default, α₁ 0.00212 at TE1) | 0.528 | 68.9 | 0.74 |
 //!
 //! The default has the best XSIM of the sweep and the sharpness of the truth; stronger weights
-//! lower NRMSE but blur (gradient ratio 0.74–0.81), weaker ones add noise. With the default:
+//! lower NRMSE but blur (gradient ratio 0.74–0.81), weaker ones add noise. Against the previous
+//! default on every dataset (QSMxT `invert tgv` on the total field for Challenge 2.0; QSMxT `run`
+//! on Challenge 2016's single wrapped echo with its brain mask):
 //!
-//! DATASETS_TABLE
+//! | Data (reference) | previous default | default |
+//! |---|---|---|
+//! | Challenge 2.0 Sim1 SNR1 | 0.528 / 68.9 / 0.74 | **0.564** / 77.2 / 1.07 |
+//! | Challenge 2.0 Sim1 SNR2 | 0.531 / 67.7 / 0.71 | **0.579** / 74.1 / 1.01 |
+//! | Challenge 2.0 Sim2 SNR1 | **0.548** / 66.6 / 0.86 | 0.524 / 72.5 / 1.08 |
+//! | Challenge 2.0 Sim2 SNR2 | **0.554** / 64.3 / 0.85 | 0.535 / 69.7 / 1.06 |
+//! | 2016 challenge, one echo at 25 ms (χ33) | 0.214 / 124.3 / 1.55 | **0.254** / 107.3 / 1.13 |
+//! | 2016 challenge, one echo at 25 ms (COSMOS) | 0.298 / 106.1 / 1.55 | **0.350** / 90.6 / 1.13 |
+//!
+//! On the multi-echo simulations the default is as sharp as the truth (gradient ratio 1.01–1.08
+//! against 0.71–0.86) with higher XSIM on Sim1 (+0.03 to +0.05), lower on Sim2 (−0.02), and NRMSE
+//! 5–9 points higher: NRMSE favours smoother maps. On the 25 ms single echo, where the previous
+//! default was weaker than this one, it improves every metric (XSIM +0.04 to +0.05, NRMSE −15 to
+//! −17 points, less noise).
 //!
 //! The previous default (α₀ = 0.00636, α₁ = 0.00212 at the first echo time) was chosen on
 //! local-field inputs among settings at or above this strength, which is why it was too smooth
