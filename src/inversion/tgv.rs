@@ -15,8 +15,9 @@
 //! Reference implementation: https://github.com/korbinian90/QuantitativeSusceptibilityMappingTGV.jl
 //! (`qsm_tgv`). The iteration, step sizes, dipole stencil, mask erosions, Laplacian mean
 //! correction and the defaults other than α (iterations from `get_default_iterations`,
-//! `erosions = 3`, `step_size = 3`) are that package's. The default α are α₀ = 0.00636,
-//! α₁ = 0.00212, not the package's `regularization = 2` (α₀ = 0.002, α₁ = 0.003), which
+//! `erosions = 3`, `step_size = 3`) are that package's. The default α are α₀ = 0.003,
+//! α₁ = 0.001 interpreted at a fixed 5 ms reference echo time, not the package's
+//! `regularization = 2` (α₀ = 0.002, α₁ = 0.003) at the echo's own TE, which
 //! [`TgvParams::tgvjl`] keeps: see *Default weights* below.
 //!
 //! # Units
@@ -29,10 +30,16 @@
 //!
 //! on the phase Laplacian `∇²φ` in rad/mm², with α in those units, and divides χ by
 //! `c = 2π·γ·B0·TE` ([`rad_per_ppm`]) at the end. QSM.rs does the same: the input (a field in
-//! ppm, or one wrapped echo in rad) becomes phase in rad at the given TE and B0 as the first
-//! step, and χ is divided by `c` as the last. α are therefore in the reference's rad units and
-//! mean what they mean there, at the scan's actual TE and B0. What the caller has decides how
-//! `∇²φ` is formed (see [`TgvInput`]):
+//! ppm, or one wrapped echo in rad) becomes phase in rad at a TE and B0 as the first step, and
+//! χ is divided by `c` as the last. α are therefore in the reference's rad units, at the TE
+//! [`TgvParams::te`] gives: a fixed reference TE by default, the echo's own TE (as in the
+//! package) with [`TgvParams::tgvjl`].
+//!
+//! Since the data term scales with `c²` and the TGV terms with `α·c`, the regularisation acting
+//! on χ in ppm scales with `α/c ∝ α/(TE·B0)`: the same α regularise a 4 ms echo 6.25× more than
+//! a 25 ms one. Solving on phase at another TE′ is the same problem with α scaled by `TE/TE′`
+//! (χ, `w` and `ψ` scale with `c`), so a wrapped echo, whose phase cannot be rescaled, gets
+//! α·TE/TE′ instead. What the caller has decides how `∇²φ` is formed (see [`TgvInput`]):
 //!
 //! - [`TgvInput::FieldPpm`]: an unwrapped field in ppm (for example a multi-echo field map),
 //!   scaled to phase at the echo time [`TgvParams::te`] picks. `∇²φ` is the ordinary discrete
@@ -100,7 +107,8 @@
 //!     (sim) and 4.9e-3 % (KKI): float32 rounding over 1655 iterations (#369).
 //!
 //! Measured against the package and, on the QSM-CI phantom, against the true χ. The total field
-//! is the input; the defaults are QSM.rs's, and "both" turns both options on. NRMSE against the
+//! is the input; the defaults are QSM.rs's as they were (α₀ 0.00636, α₁ 0.00212 at TE1),
+//! and "both" turns both options on. NRMSE against the
 //! package is over the voxels both return. NRMSE and corr against the truth are over the voxels
 //! every setting returns.
 //!
@@ -144,45 +152,48 @@
 //! - Bounding box reduction: only process the region containing the mask
 //! - Pre-allocated buffers: all temporary arrays allocated once outside the loop
 //!
-//! # Default weights: α₀ = 0.00636, α₁ = 0.00212 (the package: 0.002, 0.003)
+//! # Default weights: α₀ = 0.003, α₁ = 0.001 at a 5 ms reference TE (the package: 0.002, 0.003 at the echo's TE)
 //!
-//! α are tuning, not algorithm: [`TgvParams::default`] uses α₀ = 0.00636, α₁ = 0.00212
-//! (QSMxT decision 172, 2026-11-16), from our own evaluation, and [`TgvParams::tgvjl`] keeps
-//! the package's `regularization = 2` (α₀ = 0.002, α₁ = 0.003) for the parity runs against it.
-//! Everything else stays the package's. The new weights have the ratio α₀/α₁ = 3 of the
-//! original Python TGV-QSM's (`alpha = [0.003, 0.001]`, which the package's README lists as the
-//! original's settings) at 1.5× the strength of `regularization = 2` (geometric mean of α₀
-//! and α₁: 0.00367 against 0.00245).
+//! α are tuning, not algorithm: [`TgvParams::default`] uses α₀ = 0.003, α₁ = 0.001
+//! ([`DEFAULT_ALPHA0`], [`DEFAULT_ALPHA1`]) interpreted at a fixed reference echo time of 5 ms
+//! ([`TgvParams::te`] = [`DEFAULT_REFERENCE_TE_S`]), from our own evaluation below.
+//! [`TgvParams::tgvjl`] keeps the package's `regularization = 2` (α₀ = 0.002, α₁ = 0.003) at the
+//! echo's own TE for the parity runs against it. Everything else stays the package's. The
+//! values are the original Python TGV-QSM's `alpha = [0.003, 0.001]` (which the package's README
+//! lists as the original's settings); what differs is the TE they act at.
 //!
-//! Evidence. On two 3 T travelling-head scans (Siemens Prisma, Philips Achieva; 1 mm) the
-//! `regularization = 2` maps looked over-regularised, and ratio 3 agreed better with iLSQR
-//! (band correlation 0.89–0.90 against 0.86–0.88). The QSM challenge data were then checked
-//! (QSMxT `invert tgv`, local field given at the data's own TE and B0, converted at TE1; QSM-CI
-//! `qsm_eval`; XSIM primary): C = `regularization = 2`, D = ratio 3 at α₀ = 0.003, α₁ = 0.001,
-//! E = ratio 3 at C's strength (0.00424, 0.00141), F = ratio 3 at 1.5× C's strength (the
-//! default). XSIM / NRMSE (%):
+//! **Why a reference TE.** The regularisation acting on χ scales with α/TE (see *Units*). With α
+//! at the echo's own TE, the same α regularise a 4 ms first echo 6.25× more than a 25 ms single
+//! echo, so a default tuned on one protocol is too smooth or too noisy on another. Fixing the TE
+//! makes the strength the same on every scan (at a given B0, which enters as in the package). A
+//! field is converted to phase at 5 ms; a single wrapped echo keeps its own phase, and α are
+//! scaled by TE/5 ms, which is the same problem.
 //!
-//! | Data (reference)                          | C             | D             | E             | F (default)   |
-//! |-------------------------------------------|---------------|---------------|---------------|---------------|
-//! | 2016 challenge (χ33)                      | 0.191 / 121.4 | 0.158 / 140.5 | 0.169 / 134.8 | 0.184 / 127.1 |
-//! | 2016 challenge (COSMOS)                   | 0.280 / 102.6 | 0.231 / 120.8 | 0.247 / 115.3 | 0.268 / 108.0 |
-//! | 2016, eroded support only (χ33)           | 0.216 / 123.0 | 0.177 / 143.3 | 0.190 / 137.2 | 0.207 / 129.1 |
-//! | 2016, eroded support only (COSMOS)        | 0.315 / 102.8 | 0.258 / 122.3 | 0.276 / 116.4 | 0.301 / 108.6 |
-//! | Challenge 2.0 Sim1 SNR1                   | 0.404 / 77.5  | 0.458 / 86.3  | 0.461 / 81.8  | 0.444 / 77.3  |
-//! | Challenge 2.0 Sim1 SNR2                   | 0.407 / 74.3  | 0.486 / 79.6  | 0.479 / 76.2  | 0.452 / 72.9  |
-//! | Challenge 2.0 Sim2 SNR1                   | 0.404 / 73.8  | 0.430 / 77.4  | 0.444 / 74.7  | 0.453 / 71.8  |
-//! | Challenge 2.0 Sim2 SNR2                   | 0.408 / 72.9  | 0.449 / 75.0  | 0.458 / 72.7  | 0.463 / 70.3  |
-//! | QSM-CI simulation (2019 head model, 7 T)  | 0.404 / 66.3  | 0.486 / 62.9  | 0.483 / 62.3  | 0.472 / 62.0  |
+//! **Evidence.** QSM Challenge 2.0 Stage 2 simulations (7 T, 1 mm, TE 4/12/20/28 ms; ROMEO
+//! total field from the four echoes, the challenge's brain mask) and QSM Challenge 2016 (3 T,
+//! one echo at 25 ms, its wrapped phase; χ33 and COSMOS references), all public. Scored with
+//! QSM-CI's `qsm_eval` inside the brain mask eroded 3×, so TGV's erosions do not enter. Cells:
+//! XSIM / NRMSE (%) / gradient ratio, the mean |∇χ| of the map over the truth's inside the
+//! 4×-eroded mask (1 = as sharp as the truth; above 1 includes noise). Sim1 SNR1, the total
+//! field at TE1 = 4 ms with α₀ = 3α₁, so "α₁ at 5 ms" is α₁·5/4 (the same regularisation):
 //!
-//! F is the only ratio-3 setting that is at least as good as C on both XSIM and NRMSE on every
-//! simulation (XSIM +0.04 to +0.07), and it brings the deep-grey-matter slope closer to 1
-//! (`|1−slope|` 0.056–0.134 → 0.005–0.082). On the 2016 in-vivo data every ratio-3 setting
-//! scores below C, F least (XSIM −0.007 against χ33, −0.012 against COSMOS); the 2016
-//! challenge's metrics are known to favour smoother maps. The 2016 rows "eroded support only"
-//! are scored inside the voxels every setting returns (800,653 of the mask's 933,481), so
-//! TGV's mask erosion is not what ranks them. D scores higher XSIM than F on three simulations
-//! but lowest of all on 2016 and worst NRMSE on Challenge 2.0, so the weaker weights were not
-//! chosen. Metrics: QSMxT tgv-ratio check, 2026-11-16 (`qsmxt-ecosystem/2026-11-16-tgv-ratio/`).
+//! | α₁ at 5 ms | XSIM | NRMSE (%) | gradient ratio |
+//! |---|---|---|---|
+//! | 0.00025 | 0.496 | 91.0 | 1.54 |
+//! | 0.0005 | 0.539 | 84.2 | 1.30 |
+//! | **0.001 (default)** | **0.564** | 77.2 | 1.07 |
+//! | 0.00212 | 0.548 | 70.4 | 0.81 |
+//! | 0.00265 (the previous default, α₁ 0.00212 at TE1) | 0.528 | 68.9 | 0.74 |
+//!
+//! The default has the best XSIM of the sweep and the sharpness of the truth; stronger weights
+//! lower NRMSE but blur (gradient ratio 0.74–0.81), weaker ones add noise. With the default:
+//!
+//! DATASETS_TABLE
+//!
+//! The previous default (α₀ = 0.00636, α₁ = 0.00212 at the first echo time) was chosen on
+//! local-field inputs among settings at or above this strength, which is why it was too smooth
+//! on multi-echo data with a short first echo, and weaker than the default on long single
+//! echoes. Metrics: TGV strength investigation, 2026-12-01 (`2026-12-01-tgv-investigation/`).
 //!
 //! # Reference pipeline
 //! QuantitativeSusceptibilityMappingTGV.jl, commit 6c0886a:
@@ -292,8 +303,8 @@ pub fn rad_per_ppm(te_s: f64, b0_t: f64) -> f64 {
 #[derive(Clone, Copy, Debug)]
 pub enum TgvInput<'a> {
     /// Unwrapped total (or local) field in ppm, e.g. a multi-echo field map. It is scaled to
-    /// phase at the echo time [`TgvParams::te`] picks from `echo_times`, and its Laplacian is
-    /// the ordinary discrete Laplacian.
+    /// phase at the echo time [`TgvParams::te`] gives (a fixed time, or one picked from
+    /// `echo_times`), and its Laplacian is the ordinary discrete Laplacian.
     FieldPpm {
         /// Field in ppm.
         field: &'a [f64],
@@ -322,10 +333,20 @@ impl TgvInput<'_> {
         }
     }
 
-    /// The echo time the input is phase at (for a field, the one `te` picks) and B0.
+    /// The echo time α are interpreted at ([`TgvParams::te`]): picked from a field's
+    /// `echo_times`, or for a wrapped echo from its own `te_s` (so every choice but
+    /// [`EchoTime::Seconds`](crate::EchoTime::Seconds) is that echo's).
+    pub fn alpha_te(&self, te: crate::EchoTime) -> Result<f64, String> {
+        match *self {
+            TgvInput::FieldPpm { echo_times, .. } => te.resolve(echo_times),
+            TgvInput::WrappedPhase { te_s, .. } => te.resolve(std::slice::from_ref(&te_s)),
+        }
+    }
+
+    /// The echo time the data are phase at (for a field, the one α are interpreted at), and B0.
     fn te_b0(&self, te: crate::EchoTime) -> Result<(f64, f64), String> {
         match *self {
-            TgvInput::FieldPpm { echo_times, b0_t, .. } => Ok((te.resolve(echo_times)?, b0_t)),
+            TgvInput::FieldPpm { b0_t, .. } => Ok((self.alpha_te(te)?, b0_t)),
             TgvInput::WrappedPhase { te_s, b0_t, .. } => Ok((te_s, b0_t)),
         }
     }
@@ -333,17 +354,18 @@ impl TgvInput<'_> {
 
 /// TGV parameters. `alpha0`/`alpha1` are in the reference's rad units (see the module docs).
 ///
-/// [`Default`] is QSM.rs's TGV: the package's settings except α (α₀ = 0.00636, α₁ = 0.00212; see
-/// the module docs, *Default weights*). [`TgvParams::tgvjl`] is the package's defaults
-/// (`regularization = 2`), for parity runs.
+/// [`Default`] is QSM.rs's TGV: the package's settings except α and the TE they are interpreted
+/// at (α₀ = 0.003, α₁ = 0.001 at a 5 ms reference TE; see the module docs, *Default weights*).
+/// [`TgvParams::tgvjl`] is the package's defaults (`regularization = 2` at the echo's own TE),
+/// for parity runs.
 #[cfg_attr(feature = "introspection", derive(serde::Serialize))]
 #[derive(Clone, Debug)]
 pub struct TgvParams {
-    /// First-order TGV weight (gradient term), rad units (default [`DEFAULT_ALPHA1`]; the
-    /// package's `regularization = 2` is 0.003)
+    /// First-order TGV weight (gradient term), rad units at [`te`](Self::te) (default
+    /// [`DEFAULT_ALPHA1`]; the package's `regularization = 2` is 0.003)
     pub alpha1: f32,
-    /// Second-order TGV weight (symmetric gradient term), rad units (default
-    /// [`DEFAULT_ALPHA0`]; the package's `regularization = 2` is 0.002)
+    /// Second-order TGV weight (symmetric gradient term), rad units at [`te`](Self::te)
+    /// (default [`DEFAULT_ALPHA0`]; the package's `regularization = 2` is 0.002)
     pub alpha0: f32,
     /// Number of primal-dual iterations; `None` uses [`get_default_iterations`] for the
     /// voxel size and `step_size`, as the reference does.
@@ -352,12 +374,16 @@ pub struct TgvParams {
     pub erosions: usize,
     /// Primal step size multiplier (larger = faster but less stable; 1 is the publication)
     pub step_size: f32,
-    /// Which echo time a field ([`TgvInput::FieldPpm`]) is converted to phase at; a wrapped
-    /// echo is at its own. Default [`EchoTime::First`](crate::EchoTime::First):
+    /// The echo time α are interpreted at: TGV solves on phase at this TE. A field
+    /// ([`TgvInput::FieldPpm`]) is converted to phase at it. A wrapped echo
+    /// ([`TgvInput::WrappedPhase`]) stays at its own TE, and an explicit
+    /// [`EchoTime::Seconds`](crate::EchoTime::Seconds) scales α by `TE_echo / te`, which solves
+    /// the same problem as that echo's phase rescaled to `te` (any other choice is the echo's
+    /// own TE). Default [`DEFAULT_REFERENCE_TE_S`] (5 ms), so that the regularisation on χ
+    /// (∝ α/TE) does not depend on the scan's echo times: see the module docs, *Default
+    /// weights*. [`TgvParams::tgvjl`] uses [`EchoTime::First`](crate::EchoTime::First):
     /// QuantitativeSusceptibilityMappingTGV.jl takes the phase of one echo and its `TE`
-    /// (`qsm_tgv(phase, mask, res; TE, ...)`, README, af7650b) and has no rule for a field
-    /// combined over echoes, so the first echo time, the default where the reference does not
-    /// say.
+    /// (`qsm_tgv(phase, mask, res; TE, ...)`, README, af7650b).
     pub te: crate::EchoTime,
     /// Use the reference's divergence in the `w` update (default `false`: the exact adjoint of
     /// the symmetric gradient). The reference scales each row of `q` by that row's own
@@ -383,10 +409,15 @@ pub struct TgvParams {
     pub reference_output_box: bool,
 }
 
-/// QSM.rs's default second-order weight α₀ (rad units). See the module docs, *Default weights*.
-pub const DEFAULT_ALPHA0: f32 = 0.00636;
-/// QSM.rs's default first-order weight α₁ (rad units). See the module docs, *Default weights*.
-pub const DEFAULT_ALPHA1: f32 = 0.00212;
+/// QSM.rs's default second-order weight α₀ (rad units at [`DEFAULT_REFERENCE_TE_S`]). See the
+/// module docs, *Default weights*.
+pub const DEFAULT_ALPHA0: f32 = 0.003;
+/// QSM.rs's default first-order weight α₁ (rad units at [`DEFAULT_REFERENCE_TE_S`]). See the
+/// module docs, *Default weights*.
+pub const DEFAULT_ALPHA1: f32 = 0.001;
+/// QSM.rs's default reference echo time (s) that α are interpreted at ([`TgvParams::te`]), so
+/// the same α regularise χ equally on every scan. See the module docs, *Default weights*.
+pub const DEFAULT_REFERENCE_TE_S: f64 = 0.005;
 /// QuantitativeSusceptibilityMappingTGV.jl's default `regularization` level, whose α
 /// ([`get_default_alpha`]: α₀ = 0.002, α₁ = 0.003) [`TgvParams::tgvjl`] uses.
 pub const TGVJL_REGULARIZATION: f32 = 2.0;
@@ -401,7 +432,7 @@ impl Default for TgvParams {
             iterations: None,
             erosions: 3,
             step_size: 3.0,
-            te: crate::EchoTime::First,
+            te: crate::EchoTime::Seconds(DEFAULT_REFERENCE_TE_S),
             reference_divergence: false,
             reference_edge_erosion: false,
             reference_output_box: false,
@@ -411,12 +442,13 @@ impl Default for TgvParams {
 
 impl TgvParams {
     /// QuantitativeSusceptibilityMappingTGV.jl's defaults: α from `regularization = 2`
-    /// ([`get_default_alpha`]`(`[`TGVJL_REGULARIZATION`]`)`: α₀ = 0.002, α₁ = 0.003), and
-    /// otherwise [`TgvParams::default`], whose other settings are the package's. The parity
+    /// ([`get_default_alpha`]`(`[`TGVJL_REGULARIZATION`]`)`: α₀ = 0.002, α₁ = 0.003) at the
+    /// echo's own TE (a field at the first echo time, [`EchoTime::First`](crate::EchoTime::First)),
+    /// and otherwise [`TgvParams::default`], whose other settings are the package's. The parity
     /// runs against the package use these.
     pub fn tgvjl() -> Self {
         let (alpha0, alpha1) = get_default_alpha(TGVJL_REGULARIZATION);
-        Self { alpha0, alpha1, ..Self::default() }
+        Self { alpha0, alpha1, te: crate::EchoTime::First, ..Self::default() }
     }
 }
 
@@ -1451,6 +1483,11 @@ pub fn tgv_qsm(
             "TGV needs te_s > 0 and b0_t > 0, got TE = {te_s} s, B0 = {b0_t} T"
         )));
     }
+    // α are interpreted at `alpha_te`. A field is phase at it already (`te_s == alpha_te`); a
+    // wrapped echo at another TE gets α·TE/alpha_te, the same problem as its phase rescaled to
+    // alpha_te (data term ∝ c², TGV term ∝ α·c; module docs, *Default weights*).
+    let alpha_te = input.alpha_te(params.te).map_err(|e| InputError(format!("TGV: {e}")))?;
+    let alpha_scale = (te_s / alpha_te) as f32;
     // rad per ppm at this TE and B0: the input becomes phase in rad (the reference's units)
     // first, and χ is divided by it last (the reference's `scale`).
     let c = rad_per_ppm(te_s, b0_t);
@@ -1545,7 +1582,7 @@ pub fn tgv_qsm(
 
     // Projection thresholds are alpha values (NOT 1/alpha!)
     // Julia: projects p to ||p|| <= alpha1, q to ||q|| <= alpha0
-    let alpha = (params.alpha0, params.alpha1);
+    let alpha = (params.alpha0 * alpha_scale, params.alpha1 * alpha_scale);
 
     // Pre-allocate all workspace buffers
     let mut ws = TgvWorkspace::new(b_total);
@@ -1819,14 +1856,18 @@ mod tests {
         assert!(close(get_default_alpha(3.0), (0.003, 0.005)));
         assert!(close(get_default_alpha(4.0), (0.004, 0.007)));
         assert!(close(get_default_alpha(0.0), (0.0, 0.0)));
-        // QSM.rs's default α (module docs, *Default weights*); the package's otherwise.
+        // QSM.rs's default α at the 5 ms reference TE (module docs, *Default weights*); the
+        // package's otherwise.
         let d = TgvParams::default();
-        assert!(close((d.alpha0, d.alpha1), (0.00636, 0.00212)));
+        assert!(close((d.alpha0, d.alpha1), (0.003, 0.001)));
+        assert_eq!(d.te, crate::EchoTime::Seconds(0.005));
         assert_eq!((d.iterations, d.erosions, d.step_size), (None, 3, 3.0));
-        // The package's defaults: regularization = 2, everything else as the default.
+        // The package's defaults: regularization = 2 at the echo's own TE, everything else as
+        // the default.
         let j = TgvParams::tgvjl();
         assert!(close((j.alpha0, j.alpha1), (0.002, 0.003)));
-        assert_eq!((j.iterations, j.erosions, j.step_size, j.te), (d.iterations, d.erosions, d.step_size, d.te));
+        assert_eq!(j.te, crate::EchoTime::First);
+        assert_eq!((j.iterations, j.erosions, j.step_size), (d.iterations, d.erosions, d.step_size));
         assert!(!j.reference_divergence && !j.reference_edge_erosion && !j.reference_output_box);
         assert!((rad_per_ppm(0.004, 7.0) - 7.4907).abs() < 1e-3);
     }
@@ -2148,7 +2189,7 @@ mod tests {
         let mask = sphere_mask(n, 8.5);
         let grid = crate::Grid::new(n, n, n, 1.0, 1.0, 1.0);
         let field = test_field(n, 0.1);
-        let params = TgvParams { iterations: Some(300), erosions: 1, ..TgvParams::default() };
+        let params = TgvParams { iterations: Some(300), erosions: 1, te: crate::EchoTime::First, ..TgvParams::default() };
         let at = |te: f64, p: &TgvParams| {
             tgv_qsm(TgvInput::FieldPpm { field: &field, echo_times: &[te], b0_t: 3.0 }, &mask, &grid, p, (0.0, 0.0, 1.0), |_, _| {}).unwrap()
         };
@@ -2163,6 +2204,37 @@ mod tests {
         assert!(rel(&chi_2te, &chi_half) < 1e-5, "relative difference {}", rel(&chi_2te, &chi_half));
         // and the TE does matter for a fixed α
         assert!(rel(&chi_2te, &chi_te) > 1e-3, "TE had no effect: {}", rel(&chi_2te, &chi_te));
+    }
+
+    /// With a reference TE (the default, 5 ms) α act at that TE whatever the scan's: a field
+    /// gives the same χ whichever echo times come with it, and a wrapped echo with α·TE/5 ms
+    /// solves the same problem as its phase rescaled to 5 ms.
+    #[test]
+    fn reference_te_makes_the_regularisation_independent_of_the_echo_time() {
+        let n = 20;
+        let mask = sphere_mask(n, 8.5);
+        let grid = crate::Grid::new(n, n, n, 1.0, 1.0, 1.0);
+        let field = test_field(n, 0.02);
+        let params = TgvParams { iterations: Some(300), erosions: 1, ..TgvParams::default() };
+        let run = |input: TgvInput, p: &TgvParams| tgv_qsm(input, &mask, &grid, p, (0.0, 0.0, 1.0), |_, _| {}).unwrap();
+        let field_at = |tes: &[f64]| run(TgvInput::FieldPpm { field: &field, echo_times: tes, b0_t: 3.0 }, &params);
+        let chi = field_at(&[0.004, 0.008]);
+        assert_eq!(chi, field_at(&[0.025]), "a field's χ depends on the scan's echo times");
+        let norm = chi.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let rel = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt() / norm;
+
+        // A wrapped echo at 20 ms with the 5 ms reference is that echo with 4× α at its own TE.
+        let te = 0.020;
+        let wrap = |x: f64| (x + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+        let phase: Vec<f64> = field.iter().map(|v| wrap(v * rad_per_ppm(te, 3.0))).collect();
+        let echo = || TgvInput::WrappedPhase { phase: &phase, te_s: te, b0_t: 3.0 };
+        assert_eq!(echo().alpha_te(params.te), Ok(0.005));
+        assert_eq!(echo().alpha_te(crate::EchoTime::First), Ok(te));
+        let own = TgvParams { alpha0: params.alpha0 * 4.0, alpha1: params.alpha1 * 4.0, te: crate::EchoTime::First, ..params.clone() };
+        let chi_ref = run(echo(), &params);
+        assert!(rel(&chi_ref, &run(echo(), &own)) < 1e-5, "relative difference {}", rel(&chi_ref, &run(echo(), &own)));
+        // and it matches the field converted at 5 ms (DEL ≈ the plain Laplacian here)
+        assert!(rel(&chi_ref, &chi) < 0.02, "relative difference {}", rel(&chi_ref, &chi));
     }
 
     /// WrappedPhase of a gently varying phase equals FieldPpm of the same field at the same
@@ -2213,7 +2285,7 @@ mod tests {
     /// TGV returns χ in ppm on the scale of the field it was given: three spheres of known χ,
     /// forward-simulated through the dipole kernel, come back with a slope near 1 against the
     /// truth, whether TGV gets the field in ppm or one wrapped echo with its TE and B0 (the
-    /// default α shrink these small spheres to about 0.66). A field in ppm read as rad at TE1
+    /// default α shrink these small spheres somewhat). A field in ppm read as rad at TE1
     /// (QSM.rs#170) gave a slope of about 0.2 here.
     #[test]
     fn chi_comes_back_on_the_phantom_scale() {
@@ -2260,8 +2332,16 @@ mod tests {
         let err = tgv_qsm(input, &mask, &grid, &TgvParams::default(), (0.0, 0.0, 1.0), |_, _| {})
             .unwrap_err();
         assert!(err.to_string().contains("te_s > 0"), "{err}");
+        // A field's echo time is the one `te` gives: a bad scan echo time when it picks one, a
+        // bad reference TE otherwise.
+        let first = TgvParams { te: crate::EchoTime::First, ..TgvParams::default() };
         let input = TgvInput::FieldPpm { field: &phase, echo_times: &[0.0], b0_t: 3.0 };
-        assert!(tgv_qsm(input, &mask, &grid, &TgvParams::default(), (0.0, 0.0, 1.0), |_, _| {}).is_err());
+        assert!(tgv_qsm(input, &mask, &grid, &first, (0.0, 0.0, 1.0), |_, _| {}).is_err());
+        let zero_ref = TgvParams { te: crate::EchoTime::Seconds(0.0), ..TgvParams::default() };
+        let input = TgvInput::FieldPpm { field: &phase, echo_times: &[0.02], b0_t: 3.0 };
+        assert!(tgv_qsm(input, &mask, &grid, &zero_ref, (0.0, 0.0, 1.0), |_, _| {}).is_err());
+        let input = TgvInput::WrappedPhase { phase: &phase, te_s: 0.02, b0_t: 3.0 };
+        assert!(tgv_qsm(input, &mask, &grid, &zero_ref, (0.0, 0.0, 1.0), |_, _| {}).is_err());
         // and a mask of the wrong size is an error, not a panic
         let input = TgvInput::FieldPpm { field: &phase, echo_times: &[0.02], b0_t: 3.0 };
         assert!(tgv_qsm(input, &mask[1..], &grid, &TgvParams::default(), (0.0, 0.0, 1.0), |_, _| {}).is_err());
