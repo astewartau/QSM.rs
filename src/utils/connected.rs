@@ -1,23 +1,47 @@
-//! Connected-component labelling for binary masks.
+//! Connected-component labelling for binary masks, and the pieces and enclosed holes of a mask.
 //!
 //! [`Connectivity::Face`] matches `scipy.ndimage.label(mask)` with its default structuring
 //! element (connectivity 1, face neighbours only); [`Connectivity::Full`] matches niimath's
 //! `-bwlabel 26` (face, edge and corner neighbours).
+//!
+//! [`mask_components`] describes a mask the way the masking stage's own steps see it: its
+//! pieces as [`MaskOp::LargestComponent`](crate::pipeline::MaskOp::LargestComponent) counts them
+//! (26-connected), and its holes as [`fill_holes`](crate::utils::fill_holes) and
+//! [`MaskOp::Imfill`](crate::pipeline::MaskOp::Imfill) fill them (6-connected background not
+//! reaching the edge of the grid, as MATLAB's `imfill(bw, 'holes')` on a 3D mask).
+//!
+//! Volumes are x-fastest: voxel `(x, y, z)` is at `x + nx·(y + ny·z)`.
+
+use crate::error::{check_len, InputError};
 
 /// Which neighbours of a voxel count as touching it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Connectivity {
+pub enum Connectivity {
     /// The 6 face neighbours.
     Face,
     /// All 26 neighbours: faces, edges and corners.
     Full,
 }
 
-/// Label the connected foreground components of `mask`.
+/// Label the connected foreground (non-zero) components of `mask`, on a grid of `dims` voxels.
 ///
 /// Returns `(labels, sizes)`: `labels[i]` is 0 for background or a 1-based component id, and
-/// `sizes[k]` is the voxel count of component `k` (`sizes[0]` is unused and always 0).
-pub(crate) fn label_components(
+/// `sizes[k]` is the voxel count of component `k` (`sizes[0]` is unused and always 0). Ids are
+/// given in raster order of each component's first voxel.
+///
+/// # Errors
+/// [`InputError`] if `mask` does not have `nx·ny·nz` voxels.
+pub fn label_components(
+    mask: &[u8],
+    dims: (usize, usize, usize),
+    connectivity: Connectivity,
+) -> Result<(Vec<u32>, Vec<usize>), InputError> {
+    check_len("connected-component labelling: mask", mask.len(), dims.0 * dims.1 * dims.2)?;
+    Ok(label(mask, dims, connectivity))
+}
+
+/// [`label_components`] for a mask already known to match `dims`.
+pub(crate) fn label(
     mask: &[u8],
     dims: (usize, usize, usize),
     connectivity: Connectivity,
@@ -78,7 +102,7 @@ pub(crate) fn largest_component(
     dims: (usize, usize, usize),
     connectivity: Connectivity,
 ) -> Vec<u8> {
-    let (label, sizes) = label_components(mask, dims, connectivity);
+    let (label, sizes) = label(mask, dims, connectivity);
     if sizes.len() <= 1 {
         return mask.to_vec();
     }
@@ -90,6 +114,47 @@ pub(crate) fn largest_component(
     }
     let best = best as u32;
     label.iter().map(|&l| (l == best) as u8).collect()
+}
+
+/// The separate pieces of a mask and the holes it encloses; see [`mask_components`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaskComponents {
+    /// Voxels in each 26-connected piece of the mask, in raster order of each piece's first
+    /// voxel. Its length is the number of pieces.
+    pub pieces: Vec<usize>,
+    /// Voxels in each hole: each 6-connected piece of the background that does not reach the
+    /// edge of the grid, in raster order. Its length is the number of holes.
+    pub holes: Vec<usize>,
+}
+
+/// The pieces of `mask` (non-zero voxels, 26-connected) and the holes it encloses (6-connected
+/// background not touching the grid's edge), on a grid of `dims` voxels.
+///
+/// The connectivities are the masking stage's: pieces are what
+/// [`MaskOp::LargestComponent`](crate::pipeline::MaskOp::LargestComponent) chooses between, and
+/// holes are what [`fill_holes`](crate::utils::fill_holes) with no size limit, or
+/// [`MaskOp::Imfill`](crate::pipeline::MaskOp::Imfill), fills.
+///
+/// # Errors
+/// [`InputError`] if `mask` does not have `nx·ny·nz` voxels.
+pub fn mask_components(mask: &[u8], dims: (usize, usize, usize)) -> Result<MaskComponents, InputError> {
+    let (nx, ny, nz) = dims;
+    check_len("mask components: mask", mask.len(), nx * ny * nz)?;
+    let (_, mut pieces) = label(mask, dims, Connectivity::Full);
+    pieces.remove(0);
+    let background: Vec<u8> = mask.iter().map(|&m| (m == 0) as u8).collect();
+    let (labels, sizes) = label(&background, dims, Connectivity::Face);
+    let mut reaches_edge = vec![false; sizes.len()];
+    for (i, &l) in labels.iter().enumerate() {
+        if l != 0 {
+            let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+            if x == 0 || y == 0 || z == 0 || x + 1 == nx || y + 1 == ny || z + 1 == nz {
+                reaches_edge[l as usize] = true;
+            }
+        }
+    }
+    let holes = sizes.iter().zip(&reaches_edge).skip(1).filter(|(_, &edge)| !edge).map(|(&n, _)| n).collect();
+    Ok(MaskComponents { pieces, holes })
 }
 
 #[cfg(test)]
@@ -111,7 +176,7 @@ mod tests {
         let mut mask = vec![0u8; 4];
         mask[0] = 1; // (0,0,0)
         mask[3] = 1; // (1,1,0)
-        let (_, sizes) = label_components(&mask, dims, Connectivity::Face);
+        let (_, sizes) = label(&mask, dims, Connectivity::Face);
         assert_eq!(sizes.len() - 1, 2, "expected two separate components");
     }
 
@@ -122,9 +187,9 @@ mod tests {
         let mut mask = vec![0u8; 8];
         mask[0] = 1;
         mask[7] = 1;
-        let (_, sizes) = label_components(&mask, dims, Connectivity::Full);
+        let (_, sizes) = label_components(&mask, dims, Connectivity::Full).unwrap();
         assert_eq!(sizes, vec![0, 2]);
-        let (_, sizes) = label_components(&mask, dims, Connectivity::Face);
+        let (_, sizes) = label_components(&mask, dims, Connectivity::Face).unwrap();
         assert_eq!(sizes, vec![0, 1, 1]);
     }
 
@@ -132,5 +197,40 @@ mod tests {
     fn empty_mask_is_returned_unchanged() {
         let mask = vec![0u8; 8];
         assert_eq!(largest_component(&mask, (2, 2, 2), Connectivity::Full), mask);
+    }
+
+    #[test]
+    fn labelling_refuses_a_mask_not_matching_the_grid() {
+        let e = label_components(&[1u8; 7], (2, 2, 2), Connectivity::Face).unwrap_err();
+        assert_eq!(e.to_string(), "connected-component labelling: mask has 7 values, expected 8");
+    }
+
+    #[test]
+    fn mask_components_counts_pieces_and_enclosed_holes() {
+        // A 5×5×5 cube with its centre out, one voxel apart in a corner, and a notch cut into
+        // the cube's face from outside, which is open to the background and so not a hole.
+        let dims = (9, 9, 9);
+        let at = |x: usize, y: usize, z: usize| x + 9 * y + 81 * z;
+        let mut mask = vec![0u8; 729];
+        for z in 1..6 { for y in 1..6 { for x in 1..6 { mask[at(x, y, z)] = 1; } } }
+        mask[at(3, 3, 3)] = 0;
+        mask[at(1, 3, 3)] = 0;
+        mask[at(8, 8, 8)] = 1;
+        let c = mask_components(&mask, dims).unwrap();
+        assert_eq!(c, MaskComponents { pieces: vec![123, 1], holes: vec![1] });
+    }
+
+    #[test]
+    fn a_background_region_touching_the_grid_edge_is_not_a_hole() {
+        // A 3×3×1 ring: its centre is enclosed in-plane but lies on the grid's z edge.
+        let mut mask = vec![1u8; 9];
+        mask[4] = 0;
+        assert_eq!(mask_components(&mask, (3, 3, 1)).unwrap().holes, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn mask_components_refuses_a_mask_not_matching_the_grid() {
+        let e = mask_components(&[0u8; 9], (2, 2, 2)).unwrap_err();
+        assert_eq!(e.to_string(), "mask components: mask has 9 values, expected 8");
     }
 }

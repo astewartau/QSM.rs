@@ -223,18 +223,10 @@ pub fn apply_mask_ops(
                         continue;
                     }
                     MaskThresholdMethod::Fixed => value.or(MaskThresholdMethod::Fixed.default_value()).unwrap_or_default(),
-                    MaskThresholdMethod::Percentile => {
-                        let pct = value.or(MaskThresholdMethod::Percentile.default_value()).unwrap_or_default() / 100.0;
-                        let mut sorted: Vec<f64> = input_data.iter()
-                            .filter(|v| v.is_finite() && **v > 0.0)
-                            .copied().collect();
-                        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                        if sorted.is_empty() { 0.0 }
-                        else {
-                            let idx = ((sorted.len() as f64 * pct) as usize).min(sorted.len() - 1);
-                            sorted[idx]
-                        }
-                    }
+                    MaskThresholdMethod::Percentile => crate::utils::percentile_threshold(
+                        input_data,
+                        value.or(MaskThresholdMethod::Percentile.default_value()).unwrap_or_default(),
+                    ),
                 };
                 mask = input_data.iter()
                     .map(|&v| if v > threshold { 1u8 } else { 0u8 })

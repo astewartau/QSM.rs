@@ -124,7 +124,7 @@
 use super::config::{
     MaskOp, MaskSection, MaskThresholdMethod, MaskingInput, PipelineError, ScanMetadata,
 };
-use crate::utils::connected::{label_components, Connectivity};
+use crate::utils::connected::{label, Connectivity};
 use crate::utils::distance::distance_to_set_mm;
 use crate::utils::morphology::{dilate_mask, erode_mask, fill_holes};
 use crate::Grid;
@@ -315,7 +315,7 @@ pub fn select_source_holes(
         grid,
         params.opening_iterations,
     );
-    let (labels, sizes) = label_components(&opened, grid.dims, Connectivity::Face);
+    let (labels, sizes) = label(&opened, grid.dims, Connectivity::Face);
     let mut cores = vec![0usize; sizes.len()];
     for (&l, &q) in labels.iter().zip(quality) {
         if l != 0 && q < params.core_quality {
