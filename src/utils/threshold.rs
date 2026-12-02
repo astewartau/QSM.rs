@@ -1,6 +1,8 @@
 //! Automatic thresholding algorithms
 //!
-//! Provides Otsu's method for computing optimal thresholds on bimodal histograms.
+//! Provides Otsu's method for computing optimal thresholds on bimodal histograms, MATLAB's
+//! `graythresh`, STI Suite's GUI threshold, and the percentile threshold of the masking stage's
+//! [`MaskThresholdMethod::Percentile`](crate::pipeline::MaskThresholdMethod::Percentile) step.
 
 /// Otsu's method for automatic threshold selection
 ///
@@ -117,9 +119,47 @@ pub fn graythresh(data: &[f64]) -> f64 {
     (idx - 1.0) / 255.0
 }
 
+/// The masking stage's percentile threshold: the value at rank `⌊n · percent / 100⌋` (0-based)
+/// among the `n` positive finite values of `data`, sorted ascending, with no interpolation.
+///
+/// This is the threshold of [`MaskThresholdMethod::Percentile`](crate::pipeline::MaskThresholdMethod::Percentile),
+/// which keeps voxels strictly above it. Zero, negative and non-finite values are left out, so
+/// the background of a magnitude or quality image does not pull the percentile down. A
+/// `percent` at or above 100 gives the largest positive value, one at or below 0 (or NaN) the
+/// smallest; with no positive values the threshold is 0.
+pub fn percentile_threshold(data: &[f64], percent: f64) -> f64 {
+    percentile_thresholds(data, &[percent])[0]
+}
+
+/// [`percentile_threshold`] at each of `percents`, sorting `data` once.
+pub fn percentile_thresholds(data: &[f64], percents: &[f64]) -> Vec<f64> {
+    let mut sorted: Vec<f64> = data.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
+    sorted.sort_by(f64::total_cmp);
+    percents
+        .iter()
+        .map(|&percent| match sorted.len() {
+            0 => 0.0,
+            // `as usize` saturates: a negative or NaN rank is 0.
+            n => sorted[((n as f64 * (percent / 100.0)) as usize).min(n - 1)],
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percentile_threshold_takes_the_positive_value_at_the_floor_rank() {
+        // Positive finite values 1..=9 (zero, negatives, NaN and infinity left out).
+        let mut data: Vec<f64> = (1..=9).rev().map(f64::from).collect();
+        data.extend([0.0, -5.0, f64::NAN, f64::INFINITY]);
+        // ⌊9 · 0.5⌋ = 4 → 5; ⌊9 · 0.75⌋ = 6 → 7; the ends clamp.
+        assert_eq!(percentile_thresholds(&data, &[50.0, 75.0, 0.0, 100.0, 150.0, -1.0]),
+                   vec![5.0, 7.0, 1.0, 9.0, 9.0, 1.0]);
+        assert_eq!(percentile_threshold(&data, 50.0), 5.0);
+        assert_eq!(percentile_threshold(&[0.0, -1.0], 50.0), 0.0);
+    }
 
     #[test]
     fn graythresh_matches_matlab() {

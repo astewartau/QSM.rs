@@ -201,7 +201,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use crate::grid::Grid;
-use crate::utils::connected::{label_components, Connectivity};
+use crate::utils::connected::{label, Connectivity};
 use crate::utils::union_find::UnionFind;
 
 use super::bestpath::correct_global_offset;
@@ -494,7 +494,7 @@ fn label_regions(
 
     // Label `partition_mask[range]` as a volume of `dims` and give its components the next ids.
     let mut assign = |partition_mask: &[u8], offset: usize, dims: (usize, usize, usize)| {
-        let (labels, sizes) = label_components(partition_mask, dims, Connectivity::Face);
+        let (labels, sizes) = label(partition_mask, dims, Connectivity::Face);
         for (i, &l) in labels.iter().enumerate() {
             if l != 0 {
                 region_of[offset + i] = next_id + l - 1;
