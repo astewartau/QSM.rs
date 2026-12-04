@@ -81,6 +81,16 @@
 //!
 //! The C also prints `"%d voxels are unwrapped"`; that is not reproduced.
 //!
+//! # Known limitation: a whole region one wrap off
+//!
+//! The growth order uses the magnitude alone, with no check on the phase step, so a voxel is
+//! unwrapped against a neighbour whenever both are above the noise level, even when the true
+//! phase step between them is more than π. A path through a few dark voxels with such a step,
+//! for example at the skull base, can carry a wrong wrap into everything grown from it: a whole
+//! region ends up one wrap off (2π per echo spacing), which background-field removal cannot
+//! remove. This is MEDI's own behaviour (`mexUnwrap.c`), kept for fidelity; it is not specific to
+//! this port.
+//!
 //! # Pipeline rules
 //!
 //! `complex-fit.unwrap-region-growing`: with the complex fit

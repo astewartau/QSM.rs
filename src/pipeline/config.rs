@@ -260,7 +260,9 @@ pub enum B0EstimationMethod {
     /// by the echo spacing. MEDI uses its region-growing `unwrapPhase`
     /// ([`UnwrappingAlgorithm::MediRegionGrowing`]); the rule `complex-fit.unwrap-region-growing`
     /// offers it as the authors' setting, never preselected, and ROMEO (given MEDI's `iMag`, the
-    /// root-sum-of-squares of the echo magnitudes) stays the default.
+    /// root-sum-of-squares of the echo magnitudes) stays the default. MEDI's region growing can
+    /// leave a whole region one wrap off (2π per echo spacing) where a path through dark voxels
+    /// crosses a phase step over π; see [`crate::unwrap::medi_region_growing`].
     ///
     /// This replaces the per-echo path rather than combining unwrapped echoes: the fit has its own
     /// phase offset (`p0`), so `phase_offset_removal` does not apply and is not run. With
