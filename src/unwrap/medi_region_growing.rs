@@ -85,16 +85,11 @@
 //!
 //! The growth order uses the magnitude alone, with no check on the phase step, so a voxel is
 //! unwrapped against a neighbour whenever both are above the noise level, even when the true
-//! phase step between them is more than π. Such a step through a few dark voxels can carry a wrong
-//! wrap into everything grown from them. Seen on an in-vivo 5-echo 3 T scan (4 Dec 2026, data not
-//! public): unwrapping `Fit_ppm_complex`'s field left a contiguous block of about 13 % of the
-//! brain one whole wrap off, 2π per echo spacing (1.352 ppm at 6 ms), which background removal
-//! cannot remove. The block was entered through a few edges between very dark voxels (magnitude
-//! just above the noise level) at the skull base and temporal pole, where the true step was over
-//! π. MEDI's own MATLAB gives the identical field (R2023b, MEDI toolbox commit `83c1960`,
-//! `unwrapPhase` with `mexUnwrap.mexa64`: no voxel differs from this port by a wrap), so this is
-//! MEDI's behaviour, not a port error. A repeat scan of the same subject had no such block, and
-//! ROMEO unwrapped the same fitted field without it.
+//! phase step between them is more than π. A path through a few dark voxels with such a step,
+//! for example at the skull base, can carry a wrong wrap into everything grown from it: a whole
+//! region ends up one wrap off (2π per echo spacing), which background-field removal cannot
+//! remove. This is MEDI's own behaviour (`mexUnwrap.c`), kept for fidelity; it is not specific to
+//! this port.
 //!
 //! # Pipeline rules
 //!
