@@ -71,7 +71,10 @@ fn wrapped_diff(a: f64, b: f64) -> f64 {
     ((a - b + PI).rem_euclid(2.0 * PI) - PI).abs()
 }
 
-fn run(c: &Case, f: fn(&[&[f64]], &[&[f64]], &[f64], &FitPpmComplexParams) -> Result<FitPpmComplexResult, qsm_core::error::InputError>) -> FitPpmComplexResult {
+/// `fit_ppm_complex` or `fit_ppm_complex_te`
+type Fit = fn(&[&[f64]], &[&[f64]], &[f64], &FitPpmComplexParams) -> Result<FitPpmComplexResult, qsm_core::error::InputError>;
+
+fn run(c: &Case, f: Fit) -> FitPpmComplexResult {
     let m: Vec<&[f64]> = c.mags.iter().map(|v| v.as_slice()).collect();
     let p: Vec<&[f64]> = c.phases.iter().map(|v| v.as_slice()).collect();
     f(&m, &p, &c.tes, &FitPpmComplexParams::default()).unwrap()
