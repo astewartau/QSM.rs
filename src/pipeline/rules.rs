@@ -286,6 +286,11 @@ pub enum Fact {
     /// The scanner's manufacturer ([`Manufacturer::id`]: `"siemens"`, `"ge"`, `"philips"` or
     /// `"other"`), from the BIDS sidecar's `Manufacturer` (DICOM (0008,0070)).
     Manufacturer,
+    /// Whether the echoes are unevenly spaced: three or more echo times that
+    /// [`echo_spacing_problem`](crate::fieldmap::echo_spacing_problem) does not accept as evenly
+    /// spaced (each spacing within 0.02 ms of the first), so MEDI's complex fit runs
+    /// `Fit_ppm_complex_TE` ([`crate::utils::fit_ppm_complex_te`]). From [`ScanFacts::echo_times`].
+    UnevenEchoSpacing,
 }
 
 /// A scanner manufacturer, as far as a rule distinguishes them.
@@ -480,6 +485,8 @@ pub struct ScanFacts {
     pub dims: Option<(usize, usize, usize)>,
     /// The scanner's manufacturer, from the sidecar ([`Manufacturer::from_name`]).
     pub manufacturer: Option<Manufacturer>,
+    /// Echo times in seconds, in acquisition order.
+    pub echo_times: Option<Vec<f64>>,
     pub target: Target,
 }
 
@@ -493,6 +500,7 @@ impl ScanFacts {
             voxel_size: Some(m.voxel_size),
             dims: Some(m.dims),
             manufacturer: None,
+            echo_times: Some(m.echo_times.clone()),
             target,
         }
     }
@@ -523,6 +531,9 @@ impl ScanFacts {
                 Some(Current::Number(d.iter().map(|&v| v as f64).product()))
             }
             Fact::Manufacturer => self.manufacturer.map(|m| Current::Choice(m.id())),
+            Fact::UnevenEchoSpacing => self.echo_times.as_ref().map(|te| {
+                Current::Bool(te.len() >= 3 && crate::fieldmap::echo_spacing_problem(te).is_some())
+            }),
         }
     }
 }
@@ -1081,6 +1092,7 @@ const fn not_manufacturer(values: &'static [Value]) -> Condition {
 }
 const ON_WASM: Condition = C::Fact { fact: Fact::Target, is: Test::OneOf { values: &[Choice("wasm")] } };
 const MULTI_ECHO: Condition = fact_at_least(Fact::EchoCount, 2.0);
+const UNEVEN_ECHOES: Condition = C::Fact { fact: Fact::UnevenEchoSpacing, is: Test::OneOf { values: &[Bool(true)] } };
 /// The field strength from which `decompose.unwrap-7t` and `decompose.chi-bound-7t` fire: 7 T scanners, including those that
 /// report 6.98 T (Siemens), and nothing at 3 T or below.
 const DECOMPOSE_UNWRAP_FROM_T: f64 = 6.5;
@@ -1737,6 +1749,17 @@ pub static RULES: &[Rule] = &[
         "MEDI's pipeline unwraps its complex echo fit's field with its region-growing unwrapping, guided by the combined magnitude",
         "MEDI toolbox 2024.11.26 README.m:80-95; functions/unwrapPhase.m, mexUnwrap.c (QSM.rs \
          unwrap::medi_region_growing docs)"),
+    // Fit_ppm_complex_TE's temporal unwrapping assumes the field is under pi per first echo
+    // spacing; above it the fit is biased on uneven echoes (measured; QSM.rs
+    // utils::fit_ppm_complex_te docs). Decided 2026-12-15: keep the complex fit available there,
+    // discouraged.
+    discourage("complex-fit.uneven-echoes", &[method("field_mapping.b0_estimation", COMPLEX_FIT), UNEVEN_ECHOES],
+        "field_mapping.b0_estimation", COMPLEX_FIT, Choice("weighted-avg"), Basis::Measured,
+        "With unevenly spaced echoes, MEDI's complex fit is biased wherever the field exceeds half a cycle per first \
+         echo spacing, 1/(2(TE2 - TE1)) Hz (0.69 ppm at 3 T for a 5.67 ms first spacing), off by 0.08 ppm in a \
+         noise-free test. Unwrapping the echoes and combining them, as the weighted average does, has no such limit",
+        "QSM.rs utils::fit_ppm_complex_te docs (Fields over pi per first echo spacing; measured 2026-12-14); \
+         MEDI toolbox 2024.11.26 Fit_ppm_complex_TE.m:45-70"),
     reference("medi.field-complex-fit", &[inv(&[Choice("medi")])],
         "field_mapping.b0_estimation", COMPLEX_FIT,
         "MEDI's field map and its noise map both come from its complex echo fit",
@@ -2426,6 +2449,7 @@ mod tests {
             voxel_size: Some((1.0, 1.0, 1.0)),
             dims: Some((192, 256, 160)),
             manufacturer: Some(Manufacturer::Siemens),
+            echo_times: Some(vec![0.004, 0.008, 0.012, 0.016]),
             target: Target::Native,
         }
     }
@@ -2877,6 +2901,10 @@ mod tests {
             ("complex-fit.unwrap-region-growing", Case::new(|c| {
                 c.cfg.field_mapping.b0_estimation = B0EstimationMethod::ComplexFit(Default::default());
             })),
+            ("complex-fit.uneven-echoes", Case::new(|c| {
+                c.cfg.field_mapping.b0_estimation = B0EstimationMethod::ComplexFit(Default::default());
+                c.facts.echo_times = Some(vec![0.0077, 0.01337, 0.01879, 0.02525]);
+            })),
             ("chi-sepnet.tukey-philips", Case::new(|c| {
                 separation(S::ChiSepNet)(c);
                 c.facts.manufacturer = Some(Manufacturer::Philips);
@@ -2989,6 +3017,31 @@ mod tests {
                 assert!(!blind.ids().contains(&id), "{id} fired without scan facts");
             }
         }
+    }
+
+    /// The complex fit is discouraged on unevenly spaced echoes only: not on an even train (to
+    /// sidecar rounding), two echoes, or echo times not yet known, and not for another B0 method.
+    #[test]
+    fn complex_fit_is_discouraged_on_uneven_echoes_only() {
+        let fires = |te: Option<Vec<f64>>, complex: bool| {
+            Case::new(|c| {
+                if complex {
+                    c.cfg.field_mapping.b0_estimation = B0EstimationMethod::ComplexFit(Default::default());
+                }
+                c.facts.echo_times = te;
+            })
+            .ids()
+            .contains(&"complex-fit.uneven-echoes")
+        };
+        assert!(fires(Some(vec![0.0077, 0.01337, 0.01879, 0.02525, 0.03171, 0.03817]), true));
+        assert!(fires(Some(vec![0.005, 0.010, 0.020]), true));
+        assert!(!fires(Some(vec![0.005, 0.010, 0.020]), false), "another B0 estimation");
+        assert!(!fires(Some(vec![4.92e-3, 9.84e-3, 14.77e-3, 19.68e-3]), true), "even to sidecar rounding");
+        assert!(!fires(Some(vec![0.005, 0.012]), true), "two echoes are evenly spaced");
+        assert!(!fires(None, true), "echo times not known");
+        let r = RULES.iter().find(|r| r.id == "complex-fit.uneven-echoes").unwrap();
+        assert_eq!((r.strength, r.basis, r.default), (Strength::Discouraged, Basis::Measured, Choice("weighted-avg")));
+        assert!(r.needs_scan());
     }
 
     #[test]

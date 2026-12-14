@@ -77,8 +77,10 @@
 //! As for [`medi`](super::medi), the echo magnitudes ([`EchoMagnitudes`]) are required: the edge
 //! mask uses their root sum of squares (`iMag = sqrt(sum(abs(iField).^2,4))`) and the data weight
 //! `m = Mask./N_std` (mean 1 in the mask) uses `Fit_ppm_complex.m`'s noise map
-//! ([`fit_ppm_complex_noise`](crate::utils::fit_ppm_complex_noise)), as MEDI's pipeline makes
-//! them, so TFI always weights the data as the reference does.
+//! ([`fit_ppm_complex_noise`](crate::utils::fit_ppm_complex_noise)), or for uneven echoes
+//! `Fit_ppm_complex_TE.m`'s ([`fit_ppm_complex_noise_any_spacing`](crate::utils::fit_ppm_complex_noise_any_spacing),
+//! both in radians per `TE₂ − TE₁`), as MEDI's pipeline makes them, so TFI always weights the
+//! data as the reference does. [`TfiParams::echo_times`] holds one time per echo magnitude.
 //!
 //! Reference:
 //! Liu, Z., Kee, Y., Zhou, D., Wang, Y., Spincemaille, P. (2017). "Preconditioned total field
@@ -162,8 +164,8 @@ pub struct TfiParams {
     pub tol: f64,
     /// Field strength in Tesla (scan parameter, for the radian conversion)
     pub b0: f64,
-    /// Echo times in seconds, in acquisition order (scan parameter, for the radian
-    /// conversion).
+    /// Echo times in seconds, in acquisition order, one per echo magnitude (scan parameter, for
+    /// the radian conversion and the noise map's fit).
     pub echo_times: Vec<f64>,
     /// Which echo time the radian conversion uses. Default [`EchoTime::Spacing`]: the MEDI
     /// toolbox's `MEDI_L1.m` works on the field in radians over `delta_TE`
@@ -230,13 +232,16 @@ pub fn tfi(
     progress: impl FnMut(usize, usize),
 ) -> Vec<f64> {
     let n = grid.n_total();
-    // iMag = sqrt(sum(abs(iField).^2,4)); [~, N_std] = Fit_ppm_complex(iField)
+    // iMag = sqrt(sum(abs(iField).^2,4)); [~, N_std] = Fit_ppm_complex(iField), or
+    // Fit_ppm_complex_TE(iField, TE) for uneven echoes
     let EchoMagnitudes { data: m, n_echoes } = magnitude;
     assert!(n_echoes > 0 && m.len() == n * n_echoes, "magnitude is not n_echoes volumes");
     let imag: Vec<f64> = (0..n)
         .map(|i| (0..n_echoes).map(|e| m[i + n * e].powi(2)).sum::<f64>().sqrt())
         .collect();
-    let n_std = crate::utils::fit_ppm_complex_noise(m, n_echoes);
+    assert_eq!(params.echo_times.len(), n_echoes, "echo_times does not match the echo magnitudes");
+    let n_std = crate::utils::fit_ppm_complex_noise_any_spacing(m, &params.echo_times)
+        .unwrap_or_else(|e| panic!("TFI: {e}"));
     tfi_l1(total_field, mask, &imag, &n_std, grid, bdir, params, progress)
 }
 
@@ -771,7 +776,7 @@ mod tests {
         let field: Vec<f64> = (0..nt).map(|i| 0.01 * ((i % 7) as f64 - 3.0)).collect();
         let mag: Vec<f64> = (0..nt).map(|i| 1.0 + (i % 5) as f64).collect();
         let echoes: Vec<f64> = mag.iter().copied().chain(mag.iter().map(|v| 0.5 * v + (v % 2.0))).collect();
-        let p = small();
+        let p = TfiParams { echo_times: vec![0.005, 0.010], ..small() };
         let a = tfi(&field, &mask, EchoMagnitudes { data: &echoes, n_echoes: 2 }, &grid, (0.0, 0.0, 1.0), &p, |_, _| {});
         let rss: Vec<f64> = (0..nt).map(|i| (echoes[i].powi(2) + echoes[i + nt].powi(2)).sqrt()).collect();
         let n_std = crate::utils::fit_ppm_complex_noise(&echoes, 2);

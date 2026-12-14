@@ -146,9 +146,10 @@ use crate::utils::B0WeightType;
 ///
 /// # MEDI's field map
 ///
-/// [`B0EstimationMethod::ComplexFit`] runs MEDI's `Fit_ppm_complex` on the wrapped complex echoes,
-/// unwraps the fitted phase per echo spacing spatially with `unwrapping_algorithm`, and divides
-/// by the echo spacing. It needs `magnitudes` and evenly spaced echoes, and also returns the
+/// [`B0EstimationMethod::ComplexFit`] runs MEDI's `Fit_ppm_complex` (or `Fit_ppm_complex_TE` for
+/// uneven echoes) on the wrapped complex echoes, unwraps the fitted phase per echo spacing
+/// (`TE₂ − TE₁`) spatially with `unwrapping_algorithm`, and divides by that spacing. It needs
+/// `magnitudes` and increasing echo times (evenly spaced with bipolar correction), and also returns the
 /// field's noise map in [`FieldMappingResult::field_noise_ppm`] (MEDI's `N_std`), and the fit
 /// before unwrapping in [`FieldMappingResult::complex_fit`] (MEDI's `iFreq_raw` and `N_std`, in
 /// radians per echo spacing):
@@ -930,7 +931,7 @@ fn field_mapping_complex_fit(
     let fit = if config.bipolar_correction {
         crate::utils::fit_ppm_complex_bipolar(mags, phases, &metadata.echo_times, params)?
     } else {
-        crate::utils::fit_ppm_complex(mags, phases, &metadata.echo_times, params)?
+        crate::utils::fit_ppm_complex_any_spacing(mags, phases, &metadata.echo_times, params)?
     };
 
     progress(2, 4);
