@@ -169,7 +169,7 @@ pub mod complex {
 ///
 /// Building blocks for turning multi-echo wrapped phase into a B0 field map:
 /// phase-offset removal (MCPC-3D-S / ASPIRE), weighted B0 estimation,
-/// linear multi-echo fitting, and MEDI's complex fit (`Fit_ppm_complex`).
+/// linear multi-echo fitting, and MEDI's complex fits (`Fit_ppm_complex`, `Fit_ppm_complex_TE`).
 pub mod fieldmap {
     pub use crate::utils::multi_echo::{
         phase_offset_removal, mcpc3ds_combine, calculate_b0_weighted, multi_echo_linear_fit,
@@ -179,6 +179,10 @@ pub mod fieldmap {
         fit_ppm_complex, fit_ppm_complex_bipolar, fit_ppm_complex_noise, FitPpmComplexParams, FitPpmComplexResult,
         bipolar_signature, BipolarSignature, BIPOLAR_SIGNATURE_RAD_PER_CM,
         echo_spacing_problem, FIT_PPM_COMPLEX_SPACING_TOLERANCE_S,
+    };
+    pub use crate::utils::fit_ppm_complex_te::{
+        fit_ppm_complex_te, fit_ppm_complex_te_noise, fit_ppm_complex_any_spacing,
+        fit_ppm_complex_noise_any_spacing, fit_ppm_complex_any_spacing_problem,
     };
 }
 

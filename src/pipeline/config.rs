@@ -255,7 +255,10 @@ pub enum B0EstimationMethod {
     /// report is returned in [`FieldMappingResult::robust_fit`].
     RobustFit(RobustFitParams),
     /// MEDI's field map: the complex fit of `Fit_ppm_complex.m`
-    /// ([`fit_ppm_complex`](crate::utils::fit_ppm_complex)) to the wrapped echoes, then spatial
+    /// ([`fit_ppm_complex`](crate::utils::fit_ppm_complex)), or for unevenly spaced echoes of
+    /// `Fit_ppm_complex_TE.m` ([`fit_ppm_complex_te`](crate::utils::fit_ppm_complex_te); the
+    /// choice is [`fit_ppm_complex_any_spacing`](crate::utils::fit_ppm_complex_any_spacing)'s),
+    /// to the wrapped echoes, then spatial
     /// unwrapping of the fitted phase per echo spacing with `unwrapping_algorithm`, then division
     /// by the echo spacing. MEDI uses its region-growing `unwrapPhase`
     /// ([`UnwrappingAlgorithm::MediRegionGrowing`]); the rule `complex-fit.unwrap-region-growing`
@@ -268,8 +271,9 @@ pub enum B0EstimationMethod {
     /// phase offset (`p0`), so `phase_offset_removal` does not apply and is not run. With
     /// `bipolar_correction` on, the fit is MEDI's bipolar one, `Fit_ppm_complex_bipolar`
     /// ([`fit_ppm_complex_bipolar`](crate::utils::fit_ppm_complex_bipolar)), which fits the even
-    /// echoes' extra phase in every voxel instead of MCPC-3D-S's correction. Needs the
-    /// magnitude of every echo and evenly spaced echoes. Also returns the field's noise map
+    /// echoes' extra phase in every voxel instead of MCPC-3D-S's correction; it has no uneven-echo
+    /// version in the toolbox, so it needs evenly spaced echoes. Needs the magnitude of every echo
+    /// and increasing echo times. Also returns the field's noise map
     /// ([`FieldMappingResult::field_noise_ppm`], MEDI's `N_std`).
     ComplexFit(FitPpmComplexParams),
     /// QSMART's echo fit (`echofit.m`, [`qsmart_echofit`](crate::utils::qsmart_echofit)): the
@@ -1431,7 +1435,8 @@ pub struct FieldMappingResult {
     /// MEDI passes to PDF and MEDI_L1). `None` for every other method.
     pub field_noise_ppm: Option<Vec<f64>>,
     /// MEDI's complex fit itself, when [`B0EstimationMethod::ComplexFit`] made the field map:
-    /// [`fit_ppm_complex`](crate::utils::fit_ppm_complex)'s result, before spatial unwrapping.
+    /// [`fit_ppm_complex_any_spacing`](crate::utils::fit_ppm_complex_any_spacing)'s result (or
+    /// the bipolar fit's), before spatial unwrapping.
     /// Its [`field`](crate::utils::FitPpmComplexResult::field) is MEDI's `iFreq_raw` (phase per
     /// echo spacing, radians, wrapped) and its [`noise`](crate::utils::FitPpmComplexResult::noise)
     /// MEDI's `N_std` (radians per echo spacing), so a caller that wants them need not run the fit

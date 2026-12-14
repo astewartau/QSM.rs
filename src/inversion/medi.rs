@@ -56,7 +56,11 @@
 //! magnitudes ([`EchoMagnitudes`]) and their echo times ([`MediParams::echo_times`]) and does
 //! the same, so it always weights the data as
 //! `MEDI_L1` does in MEDI's pipeline; one echo is fitted as `Fit_ppm_complex.m` fits one echo.
-//! `Fit_ppm_complex.m` assumes evenly spaced echoes.
+//! `Fit_ppm_complex.m` assumes evenly spaced echoes; for uneven echoes the toolbox has
+//! `Fit_ppm_complex_TE.m`, whose noise map `medi` then uses
+//! ([`fit_ppm_complex_noise_any_spacing`](crate::utils::fit_ppm_complex_noise_any_spacing)). Both
+//! are in radians per `TE₂ − TE₁`, MEDI's `delta_TE`; only this weight depends on the echo
+//! times, not the field `medi` is given, which may come from any field mapping.
 //!
 //! # Zero padding
 //! `zeropad` pads the volume with zeros at the end of each axis before the inversion and crops
@@ -173,7 +177,8 @@
 //! What MEDI's own pipeline script (`README.m` of the 2024.11.26 release; the release has no
 //! `MEDI_full_process.m`) runs around `MEDI_L1`. Inputs, units and the CSF term are above.
 //! - Field map: `Fit_ppm_complex(iField)` on the complex echoes (evenly spaced; README.m:87),
-//!   which also gives `N_std`. For bipolar readouts the toolbox has `Fit_ppm_complex_bipolar`
+//!   which also gives `N_std`; for uneven echoes `Fit_ppm_complex_TE(iField, TE)` (README.m:89,
+//!   commented there; [`crate::utils::fit_ppm_complex_te`]). For bipolar readouts the toolbox has `Fit_ppm_complex_bipolar`
 //!   (not called from README.m; SEPIA's MEDI bipolar echo combination runs it), ported as
 //!   [`crate::utils::fit_ppm_complex_bipolar`] and run when bipolar correction is on.
 //!   Unwrapping: `unwrapPhase(iMag, iFreq_raw, matrix_size)`, MEDI's region-growing unwrapper
@@ -305,7 +310,7 @@ pub struct MediParams {
 pub struct EchoMagnitudes<'a> {
     /// `n_echoes` magnitude volumes, echo slowest
     pub data: &'a [f64],
-    /// Number of echoes (evenly spaced)
+    /// Number of echoes
     pub n_echoes: usize,
 }
 
@@ -360,15 +365,16 @@ pub fn medi(
     progress: impl FnMut(usize, usize),
 ) -> Vec<f64> {
     let n = grid.n_total();
-    // iMag = sqrt(sum(abs(iField).^2,4)); [~, N_std] = Fit_ppm_complex(iField)
+    // iMag = sqrt(sum(abs(iField).^2,4)); [~, N_std] = Fit_ppm_complex(iField), or
+    // Fit_ppm_complex_TE(iField, TE) for uneven echoes
     let EchoMagnitudes { data: m, n_echoes } = magnitude;
     assert!(n_echoes > 0 && m.len() == n * n_echoes, "magnitude is not n_echoes volumes");
     let imag: Vec<f64> = (0..n)
         .map(|i| (0..n_echoes).map(|e| m[i + n * e].powi(2)).sum::<f64>().sqrt())
         .collect();
-    let n_std = crate::utils::fit_ppm_complex_noise(m, n_echoes);
     let te = &params.echo_times;
     assert_eq!(te.len(), n_echoes, "echo_times does not match the echo magnitudes");
+    let n_std = crate::utils::fit_ppm_complex_noise_any_spacing(m, te).unwrap_or_else(|e| panic!("MEDI: {e}"));
     // MEDI-mSMV's vessel mask needs R2s (MEDI_L1 errors without it); MEDI's pipeline and the
     // authors' SEPIA patch compute it as arlo(TE, abs(iField)), negative values and all.
     let r2s_msmv: Option<Vec<f64>> = params.msmv.as_ref().map(|_| {

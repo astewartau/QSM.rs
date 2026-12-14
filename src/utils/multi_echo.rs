@@ -1849,7 +1849,7 @@ fn fit_ppm_complex_normal_inverse(abs_m: impl Iterator<Item = f64>) -> (f64, f64
 
 /// `sqrt(ai22)` with NaN and ±Inf set to 0, as `dp1` at the end of `Fit_ppm_complex.m` (a
 /// negative `ai22` gives a complex root there whose real part is kept, i.e. 0; NaN here).
-fn fit_ppm_complex_std(ai22: f64) -> f64 {
+pub(crate) fn fit_ppm_complex_std(ai22: f64) -> f64 {
     let v = ai22.sqrt();
     if v.is_finite() { v } else { 0.0 }
 }
@@ -1877,6 +1877,8 @@ pub fn fit_ppm_complex_noise(magnitude: &[f64], n_echoes: usize) -> Vec<f64> {
 
 /// How far, in seconds, each echo spacing may be from the first for [`fit_ppm_complex`] and
 /// MEDI's noise map ([`fit_ppm_complex_noise`]) to count the echoes as evenly spaced: 0.02 ms.
+/// Trains outside it get the uneven-echo fit, `Fit_ppm_complex_TE.m`
+/// ([`fit_ppm_complex_any_spacing`](crate::utils::fit_ppm_complex_any_spacing)).
 ///
 /// `Fit_ppm_complex.m` models the phase in echo index and takes no echo times, so it has no
 /// tolerance of its own; the check is QSM.rs's, to refuse trains the model does not describe.
@@ -1888,8 +1890,8 @@ pub fn fit_ppm_complex_noise(magnitude: &[f64], n_echoes: usize) -> Vec<f64> {
 /// really is uneven (a different first interval, a missing echo) is off by far more.
 pub const FIT_PPM_COMPLEX_SPACING_TOLERANCE_S: f64 = 2e-5;
 
-/// Why [`fit_ppm_complex`] (and so MEDI's field map and noise map, which every pipeline entry
-/// point that runs them checks with this) cannot use these echo times, or `None` if it can: they
+/// Why [`fit_ppm_complex`] (and [`fit_ppm_complex_bipolar`] and [`bipolar_signature`], which
+/// have no uneven-echo version) cannot use these echo times, or `None` if it can: they
 /// must be finite, increasing (a single echo after `TE = 0`), and evenly spaced, each spacing
 /// within [`FIT_PPM_COMPLEX_SPACING_TOLERANCE_S`] of the first. A host can call this to reject a
 /// run before any work starts, and so applies exactly the rule and tolerance QSM.rs does.
@@ -1947,7 +1949,9 @@ pub fn echo_spacing_problem(echo_times: &[f64]) -> Option<String> {
 /// the complex (coil-combined or per-channel) echoes with the default `opts`, unwraps `iFreq_raw`
 /// with `unwrapPhase(iMag, iFreq_raw, matrix_size)` (region-growing), and hands the field and
 /// `N_std` (both in radians per `delta_TE`) to `PDF` and `MEDI_L1`. For uneven echo spacing the
-/// toolbox has `Fit_ppm_complex_TE(iField, TE)` (not ported) and for bipolar readouts
+/// toolbox has `Fit_ppm_complex_TE(iField, TE)` ([`fit_ppm_complex_te`](crate::utils::fit_ppm_complex_te);
+/// [`fit_ppm_complex_any_spacing`](crate::utils::fit_ppm_complex_any_spacing) picks between the
+/// two) and for bipolar readouts
 /// `Fit_ppm_complex_bipolar` ([`fit_ppm_complex_bipolar`]). Nothing in the fit depends on the
 /// field strength.
 ///

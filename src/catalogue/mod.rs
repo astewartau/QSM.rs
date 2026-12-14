@@ -151,7 +151,8 @@ pub enum Need {
     Magnitude,
     /// At least this many echoes.
     Echoes(u8),
-    /// Evenly spaced echo times (MEDI's complex fit models the phase by echo index:
+    /// Evenly spaced echo times (the method uses MEDI's `Fit_ppm_complex`, which models the phase
+    /// by echo index, with no uneven-echo version in its toolbox:
     /// [`echo_spacing_problem`](crate::fieldmap::echo_spacing_problem)).
     EvenEchoSpacing,
     /// B0 along the slice axis: an oblique acquisition is resampled to axial first, because the

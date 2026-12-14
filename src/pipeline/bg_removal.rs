@@ -128,7 +128,8 @@ pub fn run_bg_removal_trimmed(
         }
         BgRemovalAlgorithm::Pdf => {
             // PDF weights the fit by 1/N_std, the noise of the field, which MEDI's pipeline takes
-            // from Fit_ppm_complex (radians over the echo spacing, from the echo magnitudes). PDF
+            // from Fit_ppm_complex, or Fit_ppm_complex_TE for uneven echoes (radians over the echo
+            // spacing TE(2) - TE(1), from the echo magnitudes). PDF
             // takes ppm like the others, and N_std must be in the field's unit (it sets the CG
             // tolerance), so it is converted with the factor that converts the field. That is
             // the echo spacing by the noise map's unit, not a choice of echo time: the noise is
@@ -138,7 +139,8 @@ pub fn run_bg_removal_trimmed(
             let mag = super::inversion::echo_magnitudes("PDF", magnitude, te, n_voxels)?;
             let delta_te = if te.len() == 1 { te[0] } else { te[1] - te[0] };
             let rad_per_ppm = 2.0 * std::f64::consts::PI * crate::constants::GAMMA_BAR_HZ_PER_T * metadata.field_strength * delta_te * 1e-6;
-            let n_std: Vec<f64> = crate::utils::fit_ppm_complex_noise(mag.data, mag.n_echoes)
+            let n_std: Vec<f64> = crate::utils::fit_ppm_complex_noise_any_spacing(mag.data, te)
+                .map_err(|e| PipelineError::InvalidInput(e.0))?
                 .into_iter()
                 .map(|v| v / rad_per_ppm)
                 .collect();
@@ -465,16 +467,21 @@ mod tests {
         assert!(run_bg_removal(&field, &mask, &meta, &config, Some(&vec![1.0; 2 * n]), &mut |_, _| {}).is_ok());
     }
 
-    /// The dispatcher checks the echo times with `fieldmap::echo_spacing_problem`, so a train
-    /// that is even up to sidecar rounding runs and an uneven one is refused before any work.
+    /// The dispatcher checks the echo times with `fieldmap::fit_ppm_complex_any_spacing_problem`:
+    /// a train that is even up to sidecar rounding runs, so does an uneven one (with
+    /// `Fit_ppm_complex_TE`'s noise map), and decreasing echo times are refused before any work.
     #[test]
-    fn pdf_checks_echo_spacing_with_the_public_rule() {
+    fn pdf_checks_echo_times_with_the_public_rule() {
         let (nx, ny, nz) = (8, 8, 8);
         let n = nx * ny * nz;
         let config = BgRemovalConfig { algorithm: BgRemovalAlgorithm::Pdf, ..Default::default() };
         let (field, mask) = (vec![0.1; n], vec![1u8; n]);
-        for (te, ok) in [(vec![4.92e-3, 9.84e-3, 14.77e-3, 19.68e-3], true), (vec![5e-3, 10e-3, 16e-3, 21e-3], false)] {
-            assert_eq!(crate::fieldmap::echo_spacing_problem(&te).is_none(), ok);
+        for (te, ok) in [
+            (vec![4.92e-3, 9.84e-3, 14.77e-3, 19.68e-3], true),
+            (vec![5e-3, 10e-3, 16e-3, 21e-3], true),
+            (vec![5e-3, 10e-3, 8e-3, 21e-3], false),
+        ] {
+            assert_eq!(crate::fieldmap::fit_ppm_complex_any_spacing_problem(&te).is_none(), ok);
             let meta = ScanMetadata {
                 dims: (nx, ny, nz), voxel_size: (1.0, 1.0, 1.0),
                 echo_times: te.clone(), field_strength: 3.0, b0_direction: (0.0, 0.0, 1.0),
@@ -484,7 +491,7 @@ mod tests {
             let r = run_bg_removal(&field, &mask, &meta, &config, Some(&vec![1.0; te.len() * n]), &mut |_, _| {});
             match r {
                 Ok(_) => assert!(ok, "{te:?} ran"),
-                Err(PipelineError::InvalidInput(msg)) => assert!(!ok && msg.contains("evenly spaced"), "{msg}"),
+                Err(PipelineError::InvalidInput(msg)) => assert!(!ok && msg.contains("increasing"), "{msg}"),
                 Err(other) => panic!("{other:?}"),
             }
         }

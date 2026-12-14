@@ -10,10 +10,11 @@
 
 use super::config::*;
 
-/// The echo magnitudes a MEDI-toolbox method requires (MEDI's edge mask, and the
-/// `Fit_ppm_complex` noise map that MEDI and PDF weight the data by): one volume per echo, echo
-/// slowest, for evenly spaced echoes (as `Fit_ppm_complex.m` assumes). `method` names the
-/// method in the error messages.
+/// The echo magnitudes a MEDI-toolbox method requires (MEDI's edge mask, and the noise map that
+/// MEDI, TFI and PDF weight the data by, `Fit_ppm_complex`'s or, for uneven echoes,
+/// `Fit_ppm_complex_TE`'s: [`crate::fieldmap::fit_ppm_complex_noise_any_spacing`]): one volume
+/// per echo, echo slowest, with echo times that noise map can use. `method` names the method in
+/// the error messages.
 pub(crate) fn echo_magnitudes<'a>(
     method: &str,
     magnitude: Option<&'a [f64]>,
@@ -24,7 +25,7 @@ pub(crate) fn echo_magnitudes<'a>(
     if n_echoes == 0 {
         return Err(PipelineError::InvalidInput(format!("{method} needs the echo times")));
     }
-    if let Some(problem) = crate::fieldmap::echo_spacing_problem(echo_times) {
+    if let Some(problem) = crate::fieldmap::fit_ppm_complex_any_spacing_problem(echo_times) {
         return Err(PipelineError::InvalidInput(format!("{method}'s noise map (Fit_ppm_complex) {problem}")));
     }
     match magnitude {
@@ -1389,7 +1390,8 @@ mod tests {
             assert!(run_dipole_inversion(&field, &mask, &meta, &config, None, &mut |_, _| {}).is_err());
             assert!(run_dipole_inversion(&field, &mask, &meta, &config, Some(&given[..n - 1]), &mut |_, _| {}).is_err());
         }
-        // a combined magnitude of multi-echo data, or uneven echoes, are refused
+        // a combined magnitude of multi-echo data, or decreasing echo times, are refused; uneven
+        // echoes run with Fit_ppm_complex_TE's noise map
         let meta = |tes: Vec<f64>| ScanMetadata {
             dims: (nx, ny, nz), voxel_size: (1.0, 1.0, 1.0),
             echo_times: tes, field_strength: 7.0, b0_direction: (0.0, 0.0, 1.0),
@@ -1397,7 +1399,8 @@ mod tests {
             affine: None,
         };
         assert!(run_dipole_inversion(&field, &mask, &meta(vec![0.004, 0.010, 0.016]), &config, Some(&mag), &mut |_, _| {}).is_err());
-        assert!(run_dipole_inversion(&field, &mask, &meta(vec![0.004, 0.010, 0.020]), &config, Some(&echoes), &mut |_, _| {}).is_err());
+        assert!(run_dipole_inversion(&field, &mask, &meta(vec![0.020, 0.010, 0.004]), &config, Some(&echoes), &mut |_, _| {}).is_err());
+        assert!(run_dipole_inversion(&field, &mask, &meta(vec![0.004, 0.010, 0.020]), &config, Some(&echoes), &mut |_, _| {}).is_ok());
 
         // MEDI-mSMV needs R2* (three or more echoes) for its vessel mask: refused with one echo,
         // and with three it is medi() with mSMV on

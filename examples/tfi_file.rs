@@ -30,7 +30,10 @@ fn main() {
     let n_echoes = files.split(',').count();
     let magnitude = EchoMagnitudes { data: &mags, n_echoes };
     let grid = Grid::new(f.dims.0, f.dims.1, f.dims.2, f.voxel_size.0, f.voxel_size.1, f.voxel_size.2);
-    let mut params = TfiParams { te: EchoTime::Seconds(num(5) * 1e-3), b0: num(6), ..TfiParams::default() };
+    // Echo times evenly spaced at the given spacing: TFI reads them only to pick the noise map's
+    // fit (Fit_ppm_complex for even echoes) and converts at `te`.
+    let echo_times = (1..=n_echoes).map(|k| k as f64 * num(5) * 1e-3).collect();
+    let mut params = TfiParams { te: EchoTime::Seconds(num(5) * 1e-3), b0: num(6), echo_times, ..TfiParams::default() };
     if a.len() > 10 {
         params.merit = a[10] == "merit";
     }
