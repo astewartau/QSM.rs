@@ -1521,10 +1521,8 @@ mod tests {
         assert_eq!(config.input(2), InversionInput::TotalField);
         let tfi = crate::inversion::TfiParams { max_iter: 2, cg_max_iter: 5, ..config.tfi.clone() };
         let config = InversionConfig { tfi: tfi.clone(), ..config };
-        // the echo spacing, TE(2) - TE(1), as MEDI's readers set delta_TE
-        let params = crate::inversion::TfiParams {
-            b0: 7.0, echo_times: vec![0.006], te: crate::EchoTime::First, ..tfi
-        };
+        // converted at the echo spacing, TE(2) - TE(1), as MEDI's readers set delta_TE
+        let params = crate::inversion::TfiParams { b0: 7.0, echo_times: meta.echo_times.clone(), ..tfi };
         let echoes: Vec<f64> = (0..3 * n).map(|i| 1.0 + ((i * 5) % 9) as f64).collect();
         let via_stage = run_dipole_inversion(&field, &mask, &meta, &config, Some(&echoes), &mut |_, _| {}).unwrap();
         let direct = crate::inversion::tfi(
