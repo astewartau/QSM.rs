@@ -73,7 +73,9 @@
 //! the complex-fit total field differed from a ROMEO field map by a median of 0.065 ppm where
 //! |field| > 0.69 ppm and 0.002 ppm where it is under 0.2 ppm (measured 2026-12-14, QSMxT
 //! smoke test). This is the reference's behaviour, ported as it is. It affects the field only:
-//! the noise map (`dp1`) depends on the magnitudes and echo times alone.
+//! the noise map (`dp1`) depends on the magnitudes and echo times alone. So the complex fit stays
+//! available on uneven echoes and is discouraged there (rule `complex-fit.uneven-echoes`, decided
+//! 2026-12-15), in favour of unwrapping the echoes and combining them.
 //!
 //! # Reference pipeline
 //! MEDI's pipeline script runs `[iFreq_raw, N_std] = Fit_ppm_complex(iField)` for even spacing and
@@ -85,6 +87,9 @@
 //! first), so evenly spaced echoes keep exactly [`fit_ppm_complex`]'s result and anything else gets
 //! the TE fit. The field is then unwrapped spatially (`unwrapPhase`) and goes to PDF and
 //! `MEDI_L1` with `N_std`, as after [`fit_ppm_complex`].
+//!
+//! # Pipeline rules
+//! [`crate::pipeline::rules::RULES`]: `complex-fit.uneven-echoes` (Discouraged, measured).
 //!
 //! Reference: Liu T, Wisnieff C, Lou M, Chen W, Spincemaille P, Wang Y. Nonlinear formulation of
 //! the magnetic field to source relationship for robust quantitative susceptibility mapping. MRM
