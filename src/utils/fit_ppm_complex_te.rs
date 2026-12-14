@@ -61,6 +61,20 @@
 //! Gauss-Newton is invariant to an affine change of the time axis. The unit tests below check
 //! that too, on noise-free and noisy echoes.
 //!
+//! # Fields over π per first echo spacing
+//! The start is the temporal unwrapping above, which takes the step between echoes 1 and 2 to be
+//! under π. Where the field is larger (over `1/(2·(TE₂ − TE₁))` Hz: 88 Hz, 0.69 ppm at 3 T, with
+//! a 5.67 ms first spacing), the start is aliased by `2π/(TE₂ − TE₁)` rad/s. With even echoes
+//! that alias fits every echo exactly, so the wrapped field is still right and spatial
+//! unwrapping restores it. With uneven echoes it does not, and Gauss-Newton settles near the
+//! alias: noise-free, at the echo times of the Shi et al. 2022 scan (7.70, 13.37, 18.79, 25.25,
+//! 31.71, 38.17 ms), the field is exact up to 88 Hz and off by a constant 0.363 rad per
+//! `TE₂ − TE₁` (10 Hz, 0.08 ppm at 3 T) from 95 Hz to at least 160 Hz (both signs). On that scan
+//! the complex-fit total field differed from a ROMEO field map by a median of 0.065 ppm where
+//! |field| > 0.69 ppm and 0.002 ppm where it is under 0.2 ppm (measured 2026-12-14, QSMxT
+//! smoke test). This is the reference's behaviour, ported as it is. It affects the field only:
+//! the noise map (`dp1`) depends on the magnitudes and echo times alone.
+//!
 //! # Reference pipeline
 //! MEDI's pipeline script runs `[iFreq_raw, N_std] = Fit_ppm_complex(iField)` for even spacing and
 //! has `% [iFreq_raw N_std] = Fit_ppm_complex_TE(iField,TE);` commented out under "uneven echo
