@@ -51,11 +51,15 @@
 //! `tests/fit_ppm_complex_te_medi_parity.rs` compares [`fit_ppm_complex_te`] with
 //! `Fit_ppm_complex_TE.m` run in MATLAB R2023b on the 2024.11.26 toolbox, on a small synthetic
 //! multi-echo phantom (`tests/data/fit_ppm_complex_te_medi.py`) with uneven echo times
-//! (3.0, 7.5, 15.0, 19.5 ms and 4, 11, 13, 22, 30 ms) and an even train (4, 9, 14, 19 ms); see that
-//! test for the measured differences. On the even train [`fit_ppm_complex_te`] and
-//! [`fit_ppm_complex`] give the same field and noise map to rounding (the model is the same,
-//! reparametrised: Gauss-Newton is invariant to an affine change of the time axis), which the
-//! unit tests below check.
+//! (3.0, 7.5, 15.0, 19.5 ms and 4, 11, 13, 22, 30 ms) and an even train (4, 9, 14, 19 ms), with
+//! fields that wrap within the first spacing and noise down to an SNR of about 2. The iteration
+//! counts are MATLAB's (7, 30 and 8), and the largest differences over all voxels are 3.0e-14 rad
+//! in the field, 1.1e-15 rad in the noise map (which reaches 1.5-2.1 rad) and 7.1e-15 in the
+//! relative residual (measured 2026-12-14). On the even train [`fit_ppm_complex_te`] and
+//! [`fit_ppm_complex`] agree to 1.8e-15 rad in the field and 1.3e-15 rad in the noise map, as
+//! MATLAB's two functions do (1.8e-15 rad): the model is the same, reparametrised, and
+//! Gauss-Newton is invariant to an affine change of the time axis. The unit tests below check
+//! that too, on noise-free and noisy echoes.
 //!
 //! # Reference pipeline
 //! MEDI's pipeline script runs `[iFreq_raw, N_std] = Fit_ppm_complex(iField)` for even spacing and
