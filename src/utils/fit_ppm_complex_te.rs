@@ -50,7 +50,7 @@
 //! # Agreement with the reference
 //! `tests/fit_ppm_complex_te_medi_parity.rs` compares [`fit_ppm_complex_te`] with
 //! `Fit_ppm_complex_TE.m` run in MATLAB R2023b on the 2024.11.26 toolbox, on a small synthetic
-//! multi-echo phantom (`tests/data/fit_ppm_complex_te_medi.py`) with uneven echo times
+//! multi-echo phantom (`scripts/fit_ppm_complex_te_medi_fixture.py`) with uneven echo times
 //! (3.0, 7.5, 15.0, 19.5 ms and 4, 11, 13, 22, 30 ms) and an even train (4, 9, 14, 19 ms), with
 //! fields that wrap within the first spacing and noise down to an SNR of about 2. The iteration
 //! counts are MATLAB's (7, 30 and 8), and the largest differences over all voxels are 3.0e-14 rad

@@ -1,5 +1,5 @@
 function fit_ppm_complex_te_medi(d)
-% MATLAB side of tests/data/fit_ppm_complex_te_medi.py (see there): reads d/case<k>_in.bin, runs
+% MATLAB side of scripts/fit_ppm_complex_te_medi_fixture.py (see there): reads d/case<k>_in.bin, runs
 % the MEDI toolbox's Fit_ppm_complex_TE (and Fit_ppm_complex) and writes d/case<k>_out.bin:
 % p1, dp1, relres, p0 (double volumes), iter, a flag (1 for evenly spaced echoes) and, with the
 % flag, Fit_ppm_complex's p1, dp1, relres, p0.

@@ -2,7 +2,7 @@
 //! run in licensed MATLAB R2023b, and on evenly spaced echoes against `Fit_ppm_complex.m` and
 //! QSM.rs's `fit_ppm_complex`.
 //!
-//! `tests/data/fit_ppm_complex_te_medi.bin` is made by `tests/data/fit_ppm_complex_te_medi.py`
+//! `tests/data/fit_ppm_complex_te_medi.bin` is made by `scripts/fit_ppm_complex_te_medi_fixture.py`
 //! with `tests/data/fit_ppm_complex_te_medi.m`, which builds `iField = mag .* exp(1i*phase)` and
 //! runs `[p1, dp1, relres, p0, iter] = Fit_ppm_complex_TE(iField, TE)` (and, on the even case,
 //! `Fit_ppm_complex(iField)`): three small noisy multi-echo phantoms, two with uneven echo times

@@ -5,9 +5,12 @@
 #
 # Three steps, because MATLAB runs where the licence is (UQ's Bunya, `module load matlab/R2023b`):
 #
-#   python3 tests/data/fit_ppm_complex_te_medi.py inputs DIR      # writes DIR/case<k>_in.bin
+#   python3 scripts/fit_ppm_complex_te_medi_fixture.py inputs DIR      # writes DIR/case<k>_in.bin
 #   matlab -batch "addpath('<MEDI_toolbox>/functions'); addpath('tests/data'); fit_ppm_complex_te_medi('DIR')"
-#   python3 tests/data/fit_ppm_complex_te_medi.py pack DIR tests/data/fit_ppm_complex_te_medi.bin
+#   python3 scripts/fit_ppm_complex_te_medi_fixture.py pack DIR tests/data/fit_ppm_complex_te_medi.bin
+#
+# It lives in scripts/, not next to the fixture, because the regenerate-fixtures workflow runs a
+# tests/data/<name>.py and this one cannot run MATLAB.
 #
 # fit_ppm_complex_te_medi.m (next to this file) builds iField = mag .* exp(1i*phase) and runs
 #   [p1, dp1, relres, p0, iter] = Fit_ppm_complex_TE(iField, TE);
