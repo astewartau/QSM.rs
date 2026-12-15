@@ -1,0 +1,668 @@
+# /home/uqaste15/code/QSM.rs @ 418f5d9cf50e881510ca138ce5b69cdeda017aa8 [main]
+diff --git a/src/inversion/tgv.rs b/src/inversion/tgv.rs
+index aa60b04..9ede0ac 100644
+--- a/src/inversion/tgv.rs
++++ b/src/inversion/tgv.rs
+@@ -30,6 +30,12 @@
+ 
+ use std::f32::consts::PI;
+ 
++// Pull in rayon prelude when the `parallel` feature is on so the par-iter
++// methods used by maybe_par_chunks_mut! / maybe_par_iter_mut! are in scope.
++#[cfg(feature = "parallel")]
++use rayon::prelude::*;
++use crate::{maybe_par_chunks_mut, maybe_par_iter_mut};
++
+ /// TGV parameters
+ #[derive(Clone, Debug)]
+ pub struct TgvParams {
+@@ -662,42 +668,40 @@ fn apply_stencil(
+     mask: &[u8],
+     nx: usize, ny: usize, nz: usize,
+ ) {
+-    for k in 0..nz {
++    let _ = mask;
++    let slab = nx * ny;
++    maybe_par_chunks_mut!(output, slab).enumerate().for_each(|(k, out_slab)| {
+         for j in 0..ny {
+             for i in 0..nx {
+-                let idx = i + j * nx + k * nx * ny;
+-
+-                if mask[idx] == 0 {
+-                    output[idx] = 0.0;
+-                    continue;
+-                }
++                let local = i + j * nx;
++                let global = local + k * slab;
+ 
+-                // Julia's wave_local only computes if not at boundary
+-                // If at boundary, result is 0
++                // Match Julia's `wave_local`: compute the 27-point sum at every
++                // interior voxel; the mask is only applied via pre-multiplication
++                // of `input` by the caller, never as a gate on the output.
++                // Boundary voxels (any neighbor outside the volume) return 0.
+                 if i == 0 || j == 0 || k == 0 || i + 1 >= nx || j + 1 >= ny || k + 1 >= nz {
+-                    output[idx] = 0.0;
++                    out_slab[local] = 0.0;
+                     continue;
+                 }
+ 
+                 let mut sum = 0.0f32;
+-
+                 for dk in 0..3i32 {
+                     for dj in 0..3i32 {
+                         for di in 0..3i32 {
+                             let ni = (i as i32 + di - 1) as usize;
+                             let nj = (j as i32 + dj - 1) as usize;
+                             let nk = (k as i32 + dk - 1) as usize;
+-
+-                            let nidx = ni + nj * nx + nk * nx * ny;
++                            let nidx = ni + nj * nx + nk * slab;
++                            let _ = global;
+                             sum += stencil[di as usize][dj as usize][dk as usize] * input[nidx];
+                         }
+                     }
+                 }
+-
+-                output[idx] = sum;
++                out_slab[local] = sum;
+             }
+         }
+-    }
++    });
+ }
+ 
+ /// Compute Laplacian of wrapped phase using the DEL method
+@@ -772,41 +776,35 @@ fn apply_laplacian_inplace(
+     nx: usize, ny: usize, nz: usize,
+     vsx: f32, vsy: f32, vsz: f32,
+ ) {
++    let _ = mask;
+     let hx2 = 1.0 / (vsx * vsx);
+     let hy2 = 1.0 / (vsy * vsy);
+     let hz2 = 1.0 / (vsz * vsz);
++    let slab = nx * ny;
+ 
+-    for k in 0..nz {
+-        let k_offset = k * nx * ny;
+-
++    maybe_par_chunks_mut!(output, slab).enumerate().for_each(|(k, out_slab)| {
++        let k_offset = k * slab;
+         for j in 0..ny {
+             let j_offset = j * nx;
+-
+             for i in 0..nx {
+-                let idx = i + j_offset + k_offset;
+-
+-                if mask[idx] == 0 {
+-                    output[idx] = 0.0;
+-                    continue;
+-                }
+-
++                let local = i + j_offset;
++                let idx = local + k_offset;
+                 let a0 = input[idx];
+ 
+-                // Neumann BC: use center value at boundary (matching Julia)
++                // Neumann BC: use center value at boundary (matching Julia).
+                 let a_xm = if i > 0 { input[(i - 1) + j_offset + k_offset] } else { a0 };
+                 let a_xp = if i + 1 < nx { input[(i + 1) + j_offset + k_offset] } else { a0 };
+                 let a_ym = if j > 0 { input[i + (j - 1) * nx + k_offset] } else { a0 };
+                 let a_yp = if j + 1 < ny { input[i + (j + 1) * nx + k_offset] } else { a0 };
+-                let a_zm = if k > 0 { input[i + j_offset + (k - 1) * nx * ny] } else { a0 };
+-                let a_zp = if k + 1 < nz { input[i + j_offset + (k + 1) * nx * ny] } else { a0 };
++                let a_zm = if k > 0 { input[i + j_offset + (k - 1) * slab] } else { a0 };
++                let a_zp = if k + 1 < nz { input[i + j_offset + (k + 1) * slab] } else { a0 };
+ 
+-                // Laplacian: sum of second derivatives
+-                output[idx] = hx2 * (a_xm - 2.0 * a0 + a_xp)
+-                            + hy2 * (a_ym - 2.0 * a0 + a_yp)
+-                            + hz2 * (a_zm - 2.0 * a0 + a_zp);
++                out_slab[local] = hx2 * (a_xm - 2.0 * a0 + a_xp)
++                                + hy2 * (a_ym - 2.0 * a0 + a_yp)
++                                + hz2 * (a_zm - 2.0 * a0 + a_zp);
+             }
+         }
+-    }
++    });
+ }
+ 
+ /// Erode mask by one voxel (6-connected)
+diff --git a/src/utils/gradient.rs b/src/utils/gradient.rs
+index 1756ef3..3fbbc21 100644
+--- a/src/utils/gradient.rs
++++ b/src/utils/gradient.rs
+@@ -3,6 +3,10 @@
+ //! Forward difference gradient and backward divergence operators
+ //! used in TV regularization and other algorithms.
+ 
++#[cfg(feature = "parallel")]
++use rayon::prelude::*;
++use crate::maybe_par_chunks_mut;
++
+ /// Forward difference gradient operator (in-place)
+ ///
+ /// Computes forward differences along each axis with periodic boundary conditions.
+@@ -399,6 +403,53 @@ pub fn symdiv_inplace_f32(
+     syy: &[f32], syz: &[f32], szz: &[f32],
+     nx: usize, ny: usize, nz: usize,
+     vsx: f32, vsy: f32, vsz: f32,
++) {
++    // For brevity, dispatch the three component outputs as three independent
++    // parallel passes. Each writes only to its target slice and reads the
++    // shared S-tensor inputs by index.
++    symdiv_one_component(divx, sxx, sxy, sxz, nx, ny, nz, vsx, vsy, vsz);
++    symdiv_one_component(divy, sxy, syy, syz, nx, ny, nz, vsx, vsy, vsz);
++    symdiv_one_component(divz, sxz, syz, szz, nx, ny, nz, vsx, vsy, vsz);
++}
++
++#[inline]
++fn symdiv_one_component(
++    out: &mut [f32],
++    a: &[f32], b: &[f32], c: &[f32],
++    nx: usize, ny: usize, nz: usize,
++    vsx: f32, vsy: f32, vsz: f32,
++) {
++    let hx = 1.0 / vsx;
++    let hy = 1.0 / vsy;
++    let hz = 1.0 / vsz;
++    let slab = nx * ny;
++    let _nz = nz;
++
++    maybe_par_chunks_mut!(out, slab).enumerate().for_each(|(k, out_slab)| {
++        let k_offset = k * slab;
++        for j in 0..ny {
++            let j_offset = j * nx;
++            for i in 0..nx {
++                let local = i + j_offset;
++                let idx = local + k_offset;
++                let a_xm = if i > 0 { a[(i - 1) + j_offset + k_offset] } else { 0.0 };
++                let b_ym = if j > 0 { b[i + (j - 1) * nx + k_offset] } else { 0.0 };
++                let c_zm = if k > 0 { c[i + j_offset + (k - 1) * slab] } else { 0.0 };
++                out_slab[local] = (a[idx] - a_xm) * hx
++                                + (b[idx] - b_ym) * hy
++                                + (c[idx] - c_zm) * hz;
++            }
++        }
++    });
++}
++
++#[allow(dead_code)]
++fn symdiv_inplace_f32_serial(
++    divx: &mut [f32], divy: &mut [f32], divz: &mut [f32],
++    sxx: &[f32], sxy: &[f32], sxz: &[f32],
++    syy: &[f32], syz: &[f32], szz: &[f32],
++    nx: usize, ny: usize, nz: usize,
++    vsx: f32, vsy: f32, vsz: f32,
+ ) {
+     let hx = 1.0 / vsx;
+     let hy = 1.0 / vsy;
+@@ -506,22 +557,20 @@ pub fn bdiv_masked_inplace_f32(
+     let hx = 1.0 / vsx;
+     let hy = 1.0 / vsy;
+     let hz = 1.0 / vsz;
++    let slab = nx * ny;
+ 
+-    for k in 0..nz {
+-        let k_offset = k * nx * ny;
+-
++    maybe_par_chunks_mut!(div, slab).enumerate().for_each(|(k, div_slab)| {
++        let k_offset = k * slab;
+         for j in 0..ny {
+             let j_offset = j * nx;
+-
+             for i in 0..nx {
+-                let idx = i + j_offset + k_offset;
+-
+-                if mask[idx] == 0 {
+-                    div[idx] = 0.0;
+-                    continue;
+-                }
++                let local = i + j_offset;
++                let idx = local + k_offset;
+ 
+-                // Julia: div = mask[i]*g[i] - mask[i-1]*g[i-1] (0 if i<=1)
++                // Match Julia's `div_local`: mask multiplies each tap value;
++                // the divergence itself is computed at every voxel so values
++                // one step outside the eroded mask still receive contributions
++                // from in-mask backward neighbours.
+                 let m = if mask[idx] != 0 { 1.0 } else { 0.0 };
+ 
+                 let gx_term = m * gx[idx] * hx - if i > 0 {
+@@ -541,17 +590,17 @@ pub fn bdiv_masked_inplace_f32(
+                 };
+ 
+                 let gz_term = m * gz[idx] * hz - if k > 0 {
+-                    let idx_zm = i + j_offset + (k - 1) * nx * ny;
++                    let idx_zm = i + j_offset + (k - 1) * slab;
+                     let m_zm = if mask[idx_zm] != 0 { 1.0 } else { 0.0 };
+                     m_zm * gz[idx_zm] * hz
+                 } else {
+                     0.0
+                 };
+ 
+-                div[idx] = gx_term + gy_term + gz_term;
++                div_slab[local] = gx_term + gy_term + gz_term;
+             }
+         }
+-    }
++    });
+ }
+ 
+ #[cfg(test)]
+@@ -832,16 +881,27 @@ mod tests {
+         let mut div = vec![0.0f32; n];
+         bdiv_masked_inplace_f32(&mut div, &gx, &gy, &gz, &mask, nx, ny, nz, 1.0, 1.0, 1.0);
+ 
+-        // Outside the mask, divergence should be zero
++        // Outside the mask, the contribution from the center value is zero
++        // (mask[center] = 0). Backward-neighbour contributions can still be
++        // non-zero — this matches Julia's `div_local`, which lets divergence
++        // values bleed one voxel outward from the mask boundary so the primal
++        // chi/phi/w updates outside the eroded region still see correct
++        // backward differences.
+         for k in 0..nz {
+             for j in 0..ny {
+                 for i in 0..nx {
+                     let idx = i + j * nx + k * nx * ny;
+                     if mask[idx] == 0 {
++                        // Identify which backward neighbours are inside the mask.
++                        let xm_in = i > 0 && mask[(i - 1) + j * nx + k * nx * ny] != 0;
++                        let ym_in = j > 0 && mask[i + (j - 1) * nx + k * nx * ny] != 0;
++                        let zm_in = k > 0 && mask[i + j * nx + (k - 1) * nx * ny] != 0;
++                        // Each inside backward neighbour contributes -1 (gx=1, h=1).
++                        let expected = -(xm_in as i32 + ym_in as i32 + zm_in as i32) as f32;
+                         assert!(
+-                            div[idx].abs() < 1e-6,
+-                            "div outside mask at [{},{},{}] = {}, expected 0",
+-                            i, j, k, div[idx]
++                            (div[idx] - expected).abs() < 1e-5,
++                            "div outside mask at [{},{},{}] = {}, expected {}",
++                            i, j, k, div[idx], expected
+                         );
+                     }
+                 }
+@@ -1189,10 +1249,22 @@ mod tests {
+         let mut div = vec![0.0f32; n];
+         bdiv_masked_inplace_f32(&mut div, &gx, &gy, &gz, &mask, nx, ny, nz, 1.0, 1.0, 1.0);
+ 
+-        // Outside mask should be zero
+-        for i in 0..n {
+-            if mask[i] == 0 {
+-                assert_eq!(div[i], 0.0, "Outside mask div should be zero");
++        // Outside the mask the center term is zero, but voxels one step outside
++        // the mask boundary still receive contributions from in-mask backward
++        // neighbours (matches Julia's `div_local`). Anywhere outside the
++        // one-voxel boundary, divergence should still be zero.
++        for k in 0..nz {
++            for j in 0..ny {
++                for i in 0..nx {
++                    let idx = i + j * nx + k * nx * ny;
++                    if mask[idx] != 0 { continue; }
++                    let xm_in = i > 0 && mask[(i - 1) + j * nx + k * nx * ny] != 0;
++                    let ym_in = j > 0 && mask[i + (j - 1) * nx + k * nx * ny] != 0;
++                    let zm_in = k > 0 && mask[i + j * nx + (k - 1) * nx * ny] != 0;
++                    if !(xm_in || ym_in || zm_in) {
++                        assert_eq!(div[idx], 0.0, "div should be zero away from mask boundary at [{},{},{}]", i, j, k);
++                    }
++                }
+             }
+         }
+     }
+diff --git a/tests/common/mod.rs b/tests/common/mod.rs
+index 727c471..f953349 100644
+--- a/tests/common/mod.rs
++++ b/tests/common/mod.rs
+@@ -187,6 +187,8 @@ pub struct TestData {
+     pub dims: (usize, usize, usize),
+     /// Voxel sizes in mm
+     pub voxel_size: (f64, f64, f64),
++    /// NIfTI affine (row-major 4x4)
++    pub affine: [f64; 16],
+     /// B0 direction
+     pub b0_dir: (f64, f64, f64),
+     /// Echo times in seconds
+@@ -234,6 +236,7 @@ impl TestData {
+             .collect();
+         let dims = mask_nifti.dims;
+         let voxel_size = mask_nifti.voxel_size;
++        let affine = mask_nifti.affine;
+ 
+         // Load ground truth field maps
+         let fieldmap = load_nifti_file(&format!("{}/sub-1_fieldmap.nii", deriv))?.data;
+@@ -273,6 +276,7 @@ impl TestData {
+             chi,
+             dims,
+             voxel_size,
++            affine,
+             b0_dir: (0.0, 0.0, 1.0),
+             echo_times,
+             field_strength,
+@@ -856,3 +860,119 @@ impl ChallengeMetrics {
+             self.correlation, self.xsim, elapsed.as_secs_f64());
+     }
+ }
++
++// ============================================================================
++// Per-ROI susceptibility distribution stats
++// ============================================================================
++//
++// For investigating systematic per-method biases (e.g., TGV underestimation)
++// across the challenge segmentation labels (1: Caudate, 2: GP, 3: Putamen,
++// 4: RN, 5: DN, 6: SN+STN, 7: Thalamus, 8: WM, 9: GM, 10: CSF, 11: Blood,
++// 16: Calcification). Also reports a "WholeMask" row (all in-mask voxels).
++
++/// ROI labels we care about and a stable human-readable name.
++/// Order matches the CSV emission order.
++pub const ROI_LABELS: &[(u8, &str)] = &[
++    (1, "Caudate"),
++    (2, "GlobusPallidus"),
++    (3, "Putamen"),
++    (4, "RedNucleus"),
++    (5, "DentateNucleus"),
++    (6, "SubstantiaNigraSTN"),
++    (7, "Thalamus"),
++    (8, "WhiteMatter"),
++    (9, "GrayMatter"),
++    (10, "CSF"),
++    (11, "Blood"),
++    (16, "Calcification"),
++];
++
++/// Distribution stats for one ROI on one chi map.
++pub struct RoiStats {
++    pub label: u8,
++    pub name: &'static str,
++    pub n: usize,
++    pub mean: f64,
++    pub std: f64,
++    pub median: f64,
++    pub p5: f64,
++    pub p95: f64,
++    pub min: f64,
++    pub max: f64,
++}
++
++fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
++    if sorted.is_empty() {
++        return f64::NAN;
++    }
++    let rank = p * (sorted.len() as f64 - 1.0);
++    let lo = rank.floor() as usize;
++    let hi = rank.ceil() as usize;
++    if lo == hi {
++        sorted[lo]
++    } else {
++        let frac = rank - lo as f64;
++        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
++    }
++}
++
++fn stats_from_values(label: u8, name: &'static str, mut values: Vec<f64>) -> RoiStats {
++    if values.is_empty() {
++        return RoiStats {
++            label, name, n: 0,
++            mean: f64::NAN, std: f64::NAN, median: f64::NAN,
++            p5: f64::NAN, p95: f64::NAN, min: f64::NAN, max: f64::NAN,
++        };
++    }
++    let n = values.len();
++    let mean = values.iter().sum::<f64>() / n as f64;
++    let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
++    let std = var.sqrt();
++    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
++    let median = percentile_sorted(&values, 0.5);
++    let p5 = percentile_sorted(&values, 0.05);
++    let p95 = percentile_sorted(&values, 0.95);
++    let min = values[0];
++    let max = values[n - 1];
++    RoiStats { label, name, n, mean, std, median, p5, p95, min, max }
++}
++
++/// Compute per-ROI stats from a chi map. Only voxels where `mask > 0` are
++/// considered. Returns one entry per ROI_LABELS plus a final "WholeMask" row.
++pub fn compute_roi_stats(chi: &[f64], mask: &[u8], seg: &[u8]) -> Vec<RoiStats> {
++    let mut out = Vec::with_capacity(ROI_LABELS.len() + 1);
++    for &(label, name) in ROI_LABELS {
++        let vals: Vec<f64> = chi.iter().zip(mask.iter()).zip(seg.iter())
++            .filter_map(|((&v, &m), &s)| if m > 0 && s == label { Some(v) } else { None })
++            .collect();
++        out.push(stats_from_values(label, name, vals));
++    }
++    // Whole-mask row (label 0 = sentinel for "all in-mask voxels")
++    let whole: Vec<f64> = chi.iter().zip(mask.iter())
++        .filter_map(|(&v, &m)| if m > 0 { Some(v) } else { None })
++        .collect();
++    out.push(stats_from_values(0, "WholeMask", whole));
++    out
++}
++
++/// CSV header for `emit_roi_stats_rows` output.
++pub const ROI_STATS_CSV_HEADER: &str =
++    "BFR,Inversion,ROI_label,ROI,n_vox,mean,std,median,p5,p95,min,max";
++
++/// Write one row per ROI to the CSV.
++pub fn emit_roi_stats_rows(
++    csv: &mut std::fs::File,
++    bfr_name: &str,
++    inv_name: &str,
++    stats: &[RoiStats],
++) {
++    use std::io::Write;
++    for s in stats {
++        writeln!(
++            csv,
++            "{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
++            bfr_name, inv_name, s.label, s.name, s.n,
++            s.mean, s.std, s.median, s.p5, s.p95, s.min, s.max,
++        ).expect("ROI CSV write failed");
++    }
++}
+diff --git a/tests/integration_tests.rs b/tests/integration_tests.rs
+index 8466efc..a9f9e5a 100644
+--- a/tests/integration_tests.rs
++++ b/tests/integration_tests.rs
+@@ -1339,6 +1339,11 @@ fn benchmark_all_algorithms() {
+ /// plus end-to-end pipelines (TGV, QSMART), and write full challenge metrics to
+ /// a CSV file.
+ ///
++/// BFR methods: SHARP, V-SHARP, PDF, iSMV, LBV, RESHARP, HARPERELLA, iHARPERELLA,
++/// plus a GT-Field baseline row.
++/// Inversion methods: TKD, TSVD, Tikhonov, TV-ADMM, NLTV, RTS, MEDI, iLSQR.
++/// End-to-end: TGV, QSMART.
++///
+ /// Run with: cargo test --release test_all_combinations -- --ignored --nocapture
+ #[test]
+ #[ignore]
+@@ -1351,11 +1356,44 @@ fn test_all_combinations() {
+     let (vsx, vsy, vsz) = data.voxel_size;
+     let n_total = nx * ny * nz;
+ 
+-    let csv_path = "combo_results.csv";
+-    let mut csv = std::fs::File::create(csv_path).expect("Failed to create CSV");
++    // Output dir for chi maps + CSVs (overridable via QSM_COMBO_OUTDIR env var
++    // so a Slurm job can point it at scratch space).
++    let outdir = std::env::var("QSM_COMBO_OUTDIR")
++        .unwrap_or_else(|_| "combo_results".to_string());
++    std::fs::create_dir_all(&outdir).expect("Failed to create output dir");
++    let chimaps_dir = format!("{}/chimaps", outdir);
++    std::fs::create_dir_all(&chimaps_dir).expect("Failed to create chimaps dir");
++
++    let csv_path = format!("{}/combo_results.csv", outdir);
++    let mut csv = std::fs::File::create(&csv_path).expect("Failed to create CSV");
+     writeln!(csv, "BFR,Inversion,NRMSE%,Detrend%,Tissue%,Blood%,DGM%,DGM_Lin,Calc_Dev,Streak,Corr,XSIM,BFR_Time,Inv_Time,Total_Time").unwrap();
+ 
+-    /// Write one row to the CSV and print to stdout
++    let roi_csv_path = format!("{}/combo_roi_stats.csv", outdir);
++    let mut roi_csv = std::fs::File::create(&roi_csv_path).expect("Failed to create ROI CSV");
++    writeln!(roi_csv, "{}", common::ROI_STATS_CSV_HEADER).unwrap();
++
++    // Save ground truth chi + segmentation once so plotting scripts have refs
++    {
++        use qsm_core::nifti_io::save_nifti_to_file;
++        let gt_path = format!("{}/chi_GT.nii.gz", chimaps_dir);
++        save_nifti_to_file(
++            std::path::Path::new(&gt_path), &data.chi, data.dims, data.voxel_size, &data.affine,
++        ).expect("Failed to save GT chi");
++        let seg_f64: Vec<f64> = data.segmentation.iter().map(|&s| s as f64).collect();
++        let seg_out_path = format!("{}/segmentation.nii.gz", chimaps_dir);
++        save_nifti_to_file(
++            std::path::Path::new(&seg_out_path), &seg_f64, data.dims, data.voxel_size, &data.affine,
++        ).expect("Failed to save segmentation");
++        let mask_f64: Vec<f64> = data.mask.iter().map(|&m| m as f64).collect();
++        let mask_out_path = format!("{}/brain_mask.nii.gz", chimaps_dir);
++        save_nifti_to_file(
++            std::path::Path::new(&mask_out_path), &mask_f64, data.dims, data.voxel_size, &data.affine,
++        ).expect("Failed to save mask");
++        let gt_stats = common::compute_roi_stats(&data.chi, &data.mask, &data.segmentation);
++        common::emit_roi_stats_rows(&mut roi_csv, "GT", "GT", &gt_stats);
++    }
++
++    /// Write one row to the metrics CSV and print to stdout
+     fn emit_row(
+         csv: &mut std::fs::File,
+         bfr_name: &str,
+@@ -1376,6 +1414,32 @@ fn test_all_combinations() {
+         println!("CSV: {}", line);
+     }
+ 
++    /// Save a chi map and emit one CSV row per ROI for it.
++    fn save_chi_and_stats(
++        chi: &[f64],
++        mask: &[u8],
++        seg: &[u8],
++        dims: (usize, usize, usize),
++        voxel_size: (f64, f64, f64),
++        affine: &[f64; 16],
++        chimaps_dir: &str,
++        roi_csv: &mut std::fs::File,
++        bfr_name: &str,
++        inv_name: &str,
++    ) {
++        use qsm_core::nifti_io::save_nifti_to_file;
++        let safe_bfr = bfr_name.replace(['/', ' '], "_");
++        let safe_inv = inv_name.replace(['/', ' '], "_");
++        let path = format!("{}/chi_{}_{}.nii.gz", chimaps_dir, safe_bfr, safe_inv);
++        if let Err(e) = save_nifti_to_file(
++            std::path::Path::new(&path), chi, dims, voxel_size, affine,
++        ) {
++            eprintln!("[WARN] failed to save {}: {}", path, e);
++        }
++        let stats = common::compute_roi_stats(chi, mask, seg);
++        common::emit_roi_stats_rows(roi_csv, bfr_name, inv_name, &stats);
++    }
++
+     // =========================================================================
+     // Step 1: Run all BFR methods
+     // =========================================================================
+@@ -1435,6 +1499,22 @@ fn test_all_combinations() {
+     TestResult::new("RESHARP", &result, &data.fieldmap_local, &data.mask, data.dims).print_with_time(elapsed);
+     bfr_results.push(BfrResult { name: "RESHARP".into(), local_field: result, mask, elapsed });
+ 
++    // HARPERELLA — fed the unwrapped fieldmap directly; the wrapped-Laplacian
++    // unwrap step is a no-op on smooth ppm-scale input, so this exercises the
++    // BFR component in isolation.
++    let ((result, mask), elapsed) = run_timed!("HARPERELLA", pipeline::harperella(
++        &data.fieldmap, &data.mask, nx, ny, nz, vsx, vsy, vsz, 10.0, 40
++    ));
++    TestResult::new("HARPERELLA", &result, &data.fieldmap_local, &data.mask, data.dims).print_with_time(elapsed);
++    bfr_results.push(BfrResult { name: "HARPERELLA".into(), local_field: result, mask, elapsed });
++
++    // iHARPERELLA — same approach as HARPERELLA above
++    let ((result, mask), elapsed) = run_timed!("iHARPERELLA", pipeline::iharperella(
++        &data.fieldmap, &data.mask, nx, ny, nz, vsx, vsy, vsz, 10.0, 40
++    ));
++    TestResult::new("iHARPERELLA", &result, &data.fieldmap_local, &data.mask, data.dims).print_with_time(elapsed);
++    bfr_results.push(BfrResult { name: "iHARPERELLA".into(), local_field: result, mask, elapsed });
++
+     // Ground truth local field (baseline — shows inversion-only error)
+     bfr_results.push(BfrResult {
+         name: "GT-Field".into(),
+@@ -1460,6 +1540,7 @@ fn test_all_combinations() {
+         ));
+         let c = ChallengeMetrics::compute("TKD", &result, &data.chi, &bfr.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, &bfr.name, "TKD", &c, bt, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &bfr.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, &bfr.name, "TKD");
+ 
+         // TSVD
+         let (result, elapsed) = run_timed!("TSVD", inversion::tsvd(
+@@ -1467,6 +1548,7 @@ fn test_all_combinations() {
+         ));
+         let c = ChallengeMetrics::compute("TSVD", &result, &data.chi, &bfr.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, &bfr.name, "TSVD", &c, bt, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &bfr.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, &bfr.name, "TSVD");
+ 
+         // Tikhonov
+         let (result, elapsed) = run_timed!("Tikhonov", inversion::tikhonov(
+@@ -1475,6 +1557,7 @@ fn test_all_combinations() {
+         ));
+         let c = ChallengeMetrics::compute("Tikhonov", &result, &data.chi, &bfr.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, &bfr.name, "Tikhonov", &c, bt, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &bfr.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, &bfr.name, "Tikhonov");
+ 
+         // TV-ADMM
+         let (result, elapsed) = run_timed!("TV-ADMM", inversion::tv_admm_default(
+@@ -1482,6 +1565,7 @@ fn test_all_combinations() {
+         ));
+         let c = ChallengeMetrics::compute("TV-ADMM", &result, &data.chi, &bfr.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, &bfr.name, "TV-ADMM", &c, bt, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &bfr.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, &bfr.name, "TV-ADMM");
+ 
+         // NLTV
+         let (result, elapsed) = run_timed!("NLTV", inversion::nltv_default(
+@@ -1489,6 +1573,7 @@ fn test_all_combinations() {
+         ));
+         let c = ChallengeMetrics::compute("NLTV", &result, &data.chi, &bfr.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, &bfr.name, "NLTV", &c, bt, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &bfr.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, &bfr.name, "NLTV");
+ 
+         // RTS
+         let (result, elapsed) = run_timed!("RTS", inversion::rts(
+@@ -1497,6 +1582,7 @@ fn test_all_combinations() {
+         ));
+         let c = ChallengeMetrics::compute("RTS", &result, &data.chi, &bfr.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, &bfr.name, "RTS", &c, bt, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &bfr.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, &bfr.name, "RTS");
+ 
+         // MEDI
+         let n_std = vec![1.0; n_total];
+@@ -1507,6 +1593,15 @@ fn test_all_combinations() {
+         ));
+         let c = ChallengeMetrics::compute("MEDI", &result, &data.chi, &bfr.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, &bfr.name, "MEDI", &c, bt, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &bfr.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, &bfr.name, "MEDI");
++
++        // iLSQR
++        let (result, elapsed) = run_timed!("iLSQR", inversion::ilsqr_simple(
++            &bfr.local_field, &bfr.mask, nx, ny, nz, vsx, vsy, vsz, data.b0_dir, 0.01, 50
++        ));
++        let c = ChallengeMetrics::compute("iLSQR", &result, &data.chi, &bfr.mask, &data.segmentation, data.dims);
++        emit_row(&mut csv, &bfr.name, "iLSQR", &c, bt, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &bfr.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, &bfr.name, "iLSQR");
+     }
+ 
+     // =========================================================================
+@@ -1546,6 +1641,7 @@ fn test_all_combinations() {
+ 
+         let c = ChallengeMetrics::compute("TGV", &result, &data.chi, &data.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, "E2E", "TGV", &c, 0.0, elapsed.as_secs_f64());
++        save_chi_and_stats(&result, &data.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, "E2E", "TGV");
+     }
+ 
+     // --- QSMART (full pipeline from phase) ---
+@@ -1606,9 +1702,13 @@ fn test_all_combinations() {
+         let elapsed = start.elapsed();
+         let c = ChallengeMetrics::compute("QSMART", &chi_qsmart, &data.chi, &data.mask, &data.segmentation, data.dims);
+         emit_row(&mut csv, "E2E", "QSMART", &c, 0.0, elapsed.as_secs_f64());
++        save_chi_and_stats(&chi_qsmart, &data.mask, &data.segmentation, data.dims, data.voxel_size, &data.affine, &chimaps_dir, &mut roi_csv, "E2E", "QSMART");
+     }
+ 
+     println!("
+{}", "=".repeat(120));
+-    println!("DONE — results written to {}", csv_path);
++    println!("DONE — results written to:");
++    println!("  metrics CSV: {}", csv_path);
++    println!("  ROI stats CSV: {}", roi_csv_path);
++    println!("  chi maps: {}", chimaps_dir);
+     println!("{}", "=".repeat(120));
+ }
