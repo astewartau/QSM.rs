@@ -66,6 +66,12 @@
 //!   oriented head.
 //! - **Defaults.** brainchop `--skull-strip` without `--tta`; [`MindGrabParams::default`]
 //!   matches.
+//! - **Network head.** The trained head bias (`[+1.525, −1.526]`) is kept, as brainchop's web app
+//!   keeps it. brainchop-cli dropped it before neuroneural/brainchop-cli#60 (merged 2026-10-19,
+//!   reported in neuroneural/brainchop-cli#59), which moved every logit pair by 3.05 towards brain;
+//!   from 31150c3 (that merge) on it applies the bias, and that is the version the agreement in
+//!   *Instance-norm statistics* was measured against. Older brainchop-cli masks are not the trained
+//!   network's.
 //! - **WASM.** The network always runs on the whole 256³ grid ([`CONFORM_DIM`]) and cannot be
 //!   tiled. Its registry figures (`models::registry`, `mem(…, 363_000_000, 311)` for WASM) give
 //!   `find_model("mindgrab").peak_bytes([256; 3], Heap::Wasm32)` = 363 MB + 311 B × 256³ ≈
@@ -77,7 +83,8 @@
 //! Accurate Skull Stripping for Command Line and Browser." arXiv:2506.11860.
 //! https://doi.org/10.48550/arXiv.2506.11860
 //!
-//! Reference implementation: https://github.com/neuroneural/brainchop-cli (MIT), with niimath
+//! Reference implementation: https://github.com/neuroneural/brainchop-cli (MIT; archived,
+//! development continues in neuroneural/brainchop-core), with niimath
 //! (https://github.com/rordenlab/niimath, BSD-2-Clause) for conform, labelling and reslicing.
 //!
 //! # Pipeline rules

@@ -6,6 +6,18 @@
 //! Stage 1: whole-ROI reconstruction. Stage 2: tissue-only reconstruction
 //! with vasculature excluded. Final offset adjustment combines both.
 //!
+//! # Structure
+//!
+//! QSMART runs inside the regular pipeline. Only the parts that cannot be replaced by a regular
+//! step without losing parity with the authors' code are QSMART's own: the echo fit and its
+//! reliability map `R_0` (a B0 estimation method,
+//! [`B0EstimationMethod::QsmartEchofit`]), both SDF stages, the Frangi vessel magnitude and vessel
+//! detection, the tissue-only second stage and the offset adjustment. Masking, unwrapping and the
+//! other steps are the regular ones, set to QSMART's choices by its rules (below). A regular step
+//! gains an option for QSMART only when the option is well reasoned for other pipelines too (e.g.
+//! [`FieldMappingConfig::laplacian_unmasked`]). `R_0` weights the two inversions; it is not a
+//! masking input.
+//!
 //! # Reference pipeline
 //!
 //! What the authors' toolbox (`QSMART_toolbox_v1.0`, wtsyeda/QSMART; "toolbox" below) and paper

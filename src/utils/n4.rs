@@ -124,6 +124,12 @@
 //! 1.2e-4 % NRMSE, and to 1.9e-5 % on the same volume padded to 164×206×206. Nothing in N4
 //! assumes a field strength or orientation.
 //!
+//! N4 is a step any pipeline can choose (`InhomogeneityCorrection::N4`), not part of QSMART.
+//! MriResearchTools' `makehomogeneous` is no substitute where a reference runs N4: QSMART's fixed
+//! mask threshold of 100 on the N4-corrected first echo removed every voxel of a
+//! makehomogeneous-corrected magnitude ([`crate::pipeline::qsmart`], *The mask's intensity
+//! threshold of 100*).
+//!
 //! References:
 //! Tustison, N.J., Avants, B.B., Cook, P.A., Zheng, Y., Egan, A., Yushkevich, P.A., Gee, J.C.
 //! (2010). "N4ITK: Improved N3 Bias Correction." IEEE Trans. Med. Imaging 29(6):1310-1320.

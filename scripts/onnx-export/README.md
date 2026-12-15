@@ -118,12 +118,14 @@ fixtures for `bet::mindgrab`'s parity tests (`MINDGRAB_REF_DIR`) and
 `tests/models_onnx.rs::mindgrab_matches_brainchop` (`MINDGRAB_ONNX`). It needs
 `pip install brainchop onnxruntime nibabel`.
 
-The network is deliberately not brainchop-cli's tinygrad MeshNet: that one drops the trained head
-bias (`[+1.525, -1.526]`) — `MeshNet` builds the head without a bias and `convert_keys` zips the
-state dicts, so `model.25.bias` is discarded — which shifts every logit pair by 3.05 towards
-brain. brainchop's web app (tfjs, `use_bias: true`) keeps it, as does this export. Apart from
-that the two agree: on a 96³ crop of a real input, PyTorch's logits minus the head bias match
-tinygrad's to max |diff| 2.9e-4. `--tinygrad` also runs brainchop-cli's `segment` for comparison (about an
+The network is the exported graph rather than brainchop-cli's tinygrad MeshNet because, when this
+export was written, that one dropped the trained head bias (`[+1.525, -1.526]`): `MeshNet` built
+the head without a bias and `convert_keys` zipped the state dicts, so `model.25.bias` was discarded
+and every logit pair moved by 3.05 towards brain (neuroneural/brainchop-cli#59). brainchop's web
+app (tfjs, `use_bias: true`) keeps it, as does this export. Apart from that the two agreed: on a
+96³ crop of a real input, PyTorch's logits minus the head bias matched tinygrad's to max |diff|
+2.9e-4. brainchop-cli applies the bias since neuroneural/brainchop-cli#60 (31150c3, 2026-10-19),
+so its masks from that version on match this graph's (see `bet::mindgrab`). `--tinygrad` also runs brainchop-cli's `segment` for comparison (about an
 hour and ~100 GB on 16 CPUs; tinygrad's CPU backend needs `clang` on the `PATH` and `DEV=CPU`).
 
 ## R2PRIMEnet and χ-sepnet

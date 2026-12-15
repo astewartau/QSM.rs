@@ -29,7 +29,12 @@ Checklist, for the release candidate (the `main` commit to be tagged):
    QSMxT `main` does not build against yet, pass the QSMxT branch that moves to it
    (`-f qsmxt_ref=<branch>`). The released track checks every enabled pair against the next QSMxT
    release by itself.
-3. **Release notes** are drafted from the merged PRs' bodies since the last release (there is no
-   changelog file).
-4. **Publish** the GitHub release `vX.Y.Z` at that commit, and check that `release.yml` attached
-   `qsm-core-X.Y.Z.crate`.
+3. **Release notes** are drafted from the merged PRs' bodies since the last release, in a file
+   outside the repository (there is no changelog file, and the draft is not committed).
+4. **Publish** the GitHub release `vX.Y.Z` at that commit with those notes, which starts
+   `release.yml`, and check that it attached `qsm-core-X.Y.Z.crate`:
+
+   ```bash
+   gh release create vX.Y.Z -R astewartau/QSM.rs --target <release candidate SHA> \
+     --title vX.Y.Z --notes-file <notes file outside the repository>
+   ```
