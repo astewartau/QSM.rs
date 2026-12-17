@@ -54,6 +54,37 @@
 //! On the reference's own inputs the port with both options is 3.6 % (sim) and 1.26 % (KKI) from
 //! it; with the DFT-grid kernel in double precision, 42 % and 1.25 %.
 //!
+//! # Phase-offset term (extension)
+//! Not in Liu et al. 2017 or `MEDI_L1.m`; off by default ([`TfiParams::offset_order`] 0).
+//! TFI assumes every part of the total field is the field of some susceptibility, inside the
+//! mask or outside it. A multi-echo field map meets that: the nonlinear fit removes each echo's
+//! initial phase φ0. A single-echo field map (phase / TE) keeps φ0/TE. φ0 is smooth but not
+//! harmonic, so no background susceptibility explains it, and TFI puts its non-harmonic part
+//! into χ as a smooth bright or dark centre.
+//!
+//! With `offset_order` N (1 to 3), the data term becomes `||m (D P y + B c − f)||²`. `B` holds
+//! the monomials of degree at most N in the voxel coordinates inside the mask: centred on the
+//! mask's centroid, scaled by its largest extent, each column of unit norm over the mask. `c`
+//! is unregularised and solved with `y` in the same Gauss-Newton and CG steps (`tfi_offset`).
+//! The columns need unit norm. With unit RMS instead, the offset dominates the CG residual and
+//! CG stops once `c` fits, leaving χ flattened. Only the linear data term in double precision
+//! is implemented ([`TfiParams::validate`]).
+//!
+//! Measured on the QSM-CI simulated head (164×205×205, 7 T, TE 4/12/20/28 ms; its phase carries
+//! a φ0). ROMEO field map of one echo or all four, the simulation's mask, otherwise TFI's
+//! defaults. XSIM, then NRMSE (both demeaned in the mask), against the true χ:
+//!
+//! | field | `offset_order` 0 | 2 | 3 | φ0 from a PDF pass removed first |
+//! |---|---|---|---|---|
+//! | echo 2 (12 ms) | 0.132, 196 % | 0.251, 101 % | 0.247, 101 % | 0.214, 107 % |
+//! | echo 1 (4 ms) | 0.039, 559 % | 0.116, 225 % | 0.108, 222 % | 0.065, 241 % |
+//! | 4 echoes (no φ0) | 0.364, 75.4 % | 0.361, 75.5 % | 0.358, 75.7 % | 0.349, 76.4 % |
+//!
+//! The PDF column is the alternative this replaces: a cubic fitted to PDF's local field (300
+//! iterations) and subtracted from the total field before TFI. Solving the offset inside TFI
+//! needs no second algorithm and did better on both single echoes. On a field with no φ0 it
+//! costs 0.003 XSIM at order 2. Order 2 is what the `tfi.single-echo-offset` rule proposes.
+//!
 //! # Reference pipeline
 //! From Liu et al. 2017 (Methods, in-vivo experiments); not stated above:
 //! - Brain mask (the `M` where `P = 1`): BET. Field map: nonlinear (complex) field estimation
@@ -92,7 +123,8 @@
 //! # Pipeline rules
 //!
 //! The facts above that a configuration can depart from are published as rules in
-//! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `tfi.mask-bet`, `tfi.te-spacing`.
+//! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `tfi.mask-bet`, `tfi.te-spacing`,
+//! `tfi.single-echo-offset` (with one echo, `offset_order` at least 2; from the measurements above).
 
 use num_complex::Complex64;
 use crate::fft::Fft3dWorkspace;

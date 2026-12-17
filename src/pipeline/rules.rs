@@ -2252,12 +2252,13 @@ pub static RULES: &[Rule] = &[
         when: &[inv(&[Choice("tfi")]), fact_at_most(Fact::EchoCount, 1.0)],
         setting: "inversion.tfi.offset_order",
         expect: Test::Range { min: Some(2.0), max: None },
-        default: Number(3.0),
+        default: Number(2.0),
         unit: Unit::None,
         strength: Strength::Recommended,
         basis: Basis::Measured,
         reason: "A single echo's field keeps the echo's initial phase, which TFI turns into a smooth \
-                 bright or dark centre in χ; fitting a polynomial offset with χ removes it. SIMREASON",
+                 bright or dark centre in χ. Fitting a polynomial offset with χ removed it on the \
+                 simulated head, where one echo's XSIM went from 0.132 to 0.251",
         source: "QSM.rs TfiParams::offset_order docs (module docs, Phase-offset term)",
     },
     reference("heidi.te-last", &[HEIDI_ON, MULTI_ECHO], "inversion.heidi.te", &[Choice("last")],
