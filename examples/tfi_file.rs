@@ -1,9 +1,6 @@
 //! Run `tfi` on NIfTI files, with an optional polynomial offset term ([`TfiParams::offset_order`]).
 //!
 //! usage: tfi_file <totalfield_ppm> <mask> <magnitude_4d> <B0_T> <TE1,TE2,..(s)> <bx,by,bz> <offset_order> <out_chimap>
-//!
-//! With `QSMRS_TFI_OFFSET_OUT=<path>` set, the fitted offset field (ppm) is written there as raw
-//! little-endian f64 in NIfTI voxel order.
 use qsm_core::inversion::{tfi, EchoMagnitudes, TfiParams};
 use qsm_core::io::{load_nifti_4d, read_nifti_file, save_nifti_to_file};
 use qsm_core::Grid;
@@ -28,6 +25,7 @@ fn main() {
         offset_order: a[7].parse().expect("offset order"),
         ..TfiParams::default()
     };
+    params.validate().unwrap_or_else(|e| panic!("{e}"));
     let t = std::time::Instant::now();
     let chi = tfi(&f.data, &mask, EchoMagnitudes { data: &mag, n_echoes: mdims.3 }, &grid, (b[0], b[1], b[2]), &params, |_, _| {});
     eprintln!("tfi: {:.1}s", t.elapsed().as_secs_f64());

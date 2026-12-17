@@ -185,15 +185,23 @@ pub struct TfiParams {
     /// 1 % (KKI travelling head) from the same inputs. Double precision solves the same equations
     /// more accurately, so it is the default and single precision the parity option.
     pub precision: TfiPrecision,
-    /// Order of a polynomial phase-offset term solved for with χ (0, the default: none, as in
-    /// the original). A single-echo field map (phase / TE) keeps the echo's initial phase φ0,
-    /// which no multi-echo fit has removed. φ0 is not a field of any susceptibility, so TFI
-    /// explains its non-harmonic part as χ (a smooth bright or dark centre). With an order `N > 0`
-    /// the data term becomes `||m (D P y + B c − f)||²`, where `B` holds the monomials of degree
-    /// at most `N` of the voxel coordinates inside the mask and `c` is unregularised, so smooth
-    /// low-order non-dipolar field goes into `c` instead of χ. Not part of Liu et al. 2017 or
-    /// `MEDI_L1.m`. Needs the linear data term and double precision.
+    /// Degree of a polynomial phase-offset term fitted with χ (see "Phase-offset term" in the
+    /// module docs). Default 0: no term, as in Liu et al. 2017 and `MEDI_L1.m`. Up to 3; needs
+    /// the linear data term and double precision ([`validate`](Self::validate) checks).
     pub offset_order: usize,
+}
+
+impl TfiParams {
+    /// Checks the settings [`tfi`] cannot run with.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.offset_order > 3 {
+            return Err(format!("TFI offset_order must be 0 to 3, got {}", self.offset_order));
+        }
+        if self.offset_order > 0 && !(self.linear && self.precision == TfiPrecision::Double) {
+            return Err("TFI offset_order needs the linear data term in double precision".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for TfiParams {
@@ -232,6 +240,9 @@ impl Default for TfiParams {
 ///
 /// # Returns
 /// Susceptibility `P·y` in ppm, zero outside the mask
+///
+/// # Panics
+/// If `params` does not pass [`TfiParams::validate`].
 pub fn tfi(
     total_field: &[f64],
     mask: &[u8],
@@ -307,7 +318,7 @@ fn tfi_l1(
         });
     }
     if params.offset_order > 0 {
-        assert!(params.linear && params.precision == TfiPrecision::Double, "TFI offset_order needs the linear data term in double precision");
+        assert!(params.validate().is_ok(), "TFI: {}", params.validate().unwrap_err());
         return tfi_offset(&rdf, &mask, &p, n_std, &dk, &wg, grid, ppm_to_rad, params, progress);
     }
     if params.precision == TfiPrecision::Single {
@@ -611,12 +622,6 @@ fn tfi_offset(
         }
     }
     progress(total, total);
-    if let Ok(path) = std::env::var("QSMRS_TFI_OFFSET_OUT") {
-        // prototype diagnostic: the fitted offset field in ppm, raw little-endian f64
-        apply_b(&c, &mut off);
-        let raw: Vec<u8> = off.iter().flat_map(|v| (v / ppm_to_rad).to_le_bytes()).collect();
-        std::fs::write(path, raw).expect("write offset");
-    }
     (0..n).map(|i| if mask[i] { p[i] * x[i] / ppm_to_rad } else { 0.0 }).collect()
 }
 
@@ -960,6 +965,37 @@ mod tests {
         let p7 = TfiParams { b0: 7.0, ..small() };
         let b = tfi_l1(&field, &mask, &mag, &vec![1.0; mag.len()], &grid, (0.0, 0.0, 1.0), &p7, |_, _| {});
         assert_ne!(a, b);
+    }
+
+    /// A smooth non-dipolar field (a quadratic with a Laplacian, as a single echo's initial
+    /// phase is) becomes χ without the offset term and goes into the term with it.
+    #[test]
+    fn offset_term_takes_a_quadratic_field_out_of_chi() {
+        let n = 16;
+        let nt = n * n * n;
+        let grid = Grid::new(n, n, n, 1.0, 1.0, 1.0);
+        let mask = cube_mask(n, 3, 13);
+        let field: Vec<f64> = (0..nt)
+            .map(|i| {
+                let (x, y, z) = ((i % n) as f64 - 7.5, ((i / n) % n) as f64 - 7.5, (i / (n * n)) as f64 - 7.5);
+                1e-3 * (x * x + y * y + z * z)
+            })
+            .collect();
+        let mag = vec![1.0; nt];
+        let rms = |chi: &[f64]| (chi.iter().map(|v| v * v).sum::<f64>() / mask.iter().filter(|&&m| m != 0).count() as f64).sqrt();
+        let p = TfiParams { cg_max_iter: 50, max_iter: 5, ..TfiParams::default() };
+        let plain = rms(&tfi_l1(&field, &mask, &mag, &vec![1.0; nt], &grid, (0.0, 0.0, 1.0), &p, |_, _| {}));
+        let with = rms(&tfi_l1(&field, &mask, &mag, &vec![1.0; nt], &grid, (0.0, 0.0, 1.0), &TfiParams { offset_order: 2, ..p }, |_, _| {}));
+        assert!(with < 0.1 * plain, "χ RMS {with} with the offset term, {plain} without");
+    }
+
+    #[test]
+    fn offset_order_needs_the_linear_double_solve_and_at_most_three() {
+        assert!(TfiParams { offset_order: 3, ..TfiParams::default() }.validate().is_ok());
+        assert!(TfiParams { offset_order: 4, ..TfiParams::default() }.validate().is_err());
+        assert!(TfiParams { offset_order: 2, linear: false, ..TfiParams::default() }.validate().is_err());
+        assert!(TfiParams { offset_order: 2, precision: TfiPrecision::Single, ..TfiParams::default() }.validate().is_err());
+        assert!(TfiParams { linear: false, precision: TfiPrecision::Single, ..TfiParams::default() }.validate().is_ok());
     }
 
     /// Echo magnitudes give the RSS edge mask and the Fit_ppm_complex noise map.

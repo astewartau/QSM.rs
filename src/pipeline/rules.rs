@@ -626,6 +626,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("inversion.medi.msmv.prefilter", "MEDI-mSMV's SMV prefilter (MsmvParams::prefilter, bool); only with MEDI-mSMV"),
     ("inversion.medi.te", "Echo time MEDI converts at (EchoTime); only with MEDI"),
     ("inversion.tfi.te", "Echo time TFI converts at (EchoTime); only with TFI"),
+    ("inversion.tfi.offset_order", "Degree of TFI's phase-offset term, 0 for none (TfiParams::offset_order); only with TFI"),
     ("inversion.apply_heidi", "HEIDI's cone fill after the inversion (InversionConfig::apply_heidi, bool)"),
     ("inversion.heidi.cone_threshold", "HEIDI's cone threshold, |D| (HeidiParams::cone_threshold); only with HEIDI"),
     ("inversion.heidi.te", "Echo time HEIDI converts at (EchoTime); only with HEIDI"),
@@ -932,6 +933,7 @@ pub fn current(input: &RuleInput, facts: &ScanFacts, setting: &str) -> Option<Ve
         },
         "inversion.medi.te" => gated(alg(&[A::Medi]), Current::Choice(echo_time_id(c.inversion.medi.te))),
         "inversion.tfi.te" => gated(alg(&[A::Tfi]), Current::Choice(echo_time_id(c.inversion.tfi.te))),
+        "inversion.tfi.offset_order" => gated(alg(&[A::Tfi]), Current::Number(c.inversion.tfi.offset_order as f64)),
         "inversion.apply_heidi" => one(Current::Bool(c.inversion.apply_heidi)),
         "inversion.heidi.cone_threshold" => gated(c.inversion.apply_heidi, Current::Number(c.inversion.heidi.cone_threshold)),
         "inversion.heidi.te" => gated(c.inversion.apply_heidi, Current::Choice(echo_time_id(c.inversion.heidi.te))),
@@ -2244,6 +2246,20 @@ pub static RULES: &[Rule] = &[
     reference("tfi.te-spacing", &[inv(&[Choice("tfi")]), MULTI_ECHO], "inversion.tfi.te", &[Choice("spacing")],
         "TFI converts the field to phase at the echo spacing, as MEDI does",
         "MEDI toolbox 2024.11.26 MEDI_L1.m:202 (QSM.rs TfiParams::te, #276)"),
+    // A single-echo field keeps the echo's initial phase, which TFI otherwise takes for χ.
+    Rule {
+        id: "tfi.single-echo-offset",
+        when: &[inv(&[Choice("tfi")]), fact_at_most(Fact::EchoCount, 1.0)],
+        setting: "inversion.tfi.offset_order",
+        expect: Test::Range { min: Some(2.0), max: None },
+        default: Number(3.0),
+        unit: Unit::None,
+        strength: Strength::Recommended,
+        basis: Basis::Measured,
+        reason: "A single echo's field keeps the echo's initial phase, which TFI turns into a smooth \
+                 bright or dark centre in χ; fitting a polynomial offset with χ removes it. SIMREASON",
+        source: "QSM.rs TfiParams::offset_order docs (module docs, Phase-offset term)",
+    },
     reference("heidi.te-last", &[HEIDI_ON, MULTI_ECHO], "inversion.heidi.te", &[Choice("last")],
         "The HEIDI package converts the field at the last echo time",
         "qsm_heidi phase2susceptibilityfactor.m L70-71 (QSM.rs HeidiParams::te, #276)"),
@@ -2778,6 +2794,7 @@ mod tests {
             ("star.te-sum", Case::new(|c| { inversion(I::Star)(c); c.cfg.inversion.star.te = crate::EchoTime::First })),
             ("medi.te-spacing", Case::new(|c| { inversion(I::Medi)(c); c.cfg.inversion.medi.te = crate::EchoTime::First })),
             ("tfi.te-spacing", Case::new(|c| { inversion(I::Tfi)(c); c.cfg.inversion.tfi.te = crate::EchoTime::Last })),
+            ("tfi.single-echo-offset", Case::new(|c| { inversion(I::Tfi)(c); c.facts.echo_count = Some(1) })),
             ("heidi.te-last", Case::new(|c| {
                 inversion(I::Lsqr)(c);
                 c.cfg.inversion.apply_heidi = true;
