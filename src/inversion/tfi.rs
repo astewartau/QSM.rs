@@ -185,6 +185,15 @@ pub struct TfiParams {
     /// 1 % (KKI travelling head) from the same inputs. Double precision solves the same equations
     /// more accurately, so it is the default and single precision the parity option.
     pub precision: TfiPrecision,
+    /// Order of a polynomial phase-offset term solved for with χ (0, the default: none, as in
+    /// the original). A single-echo field map (phase / TE) keeps the echo's initial phase φ0,
+    /// which no multi-echo fit has removed. φ0 is not a field of any susceptibility, so TFI
+    /// explains its non-harmonic part as χ (a smooth bright or dark centre). With an order `N > 0`
+    /// the data term becomes `||m (D P y + B c − f)||²`, where `B` holds the monomials of degree
+    /// at most `N` of the voxel coordinates inside the mask and `c` is unregularised, so smooth
+    /// low-order non-dipolar field goes into `c` instead of χ. Not part of Liu et al. 2017 or
+    /// `MEDI_L1.m`. Needs the linear data term and double precision.
+    pub offset_order: usize,
 }
 
 impl Default for TfiParams {
@@ -205,6 +214,7 @@ impl Default for TfiParams {
             te: EchoTime::Spacing,
             kernel: TfiKernel::Dft,
             precision: TfiPrecision::Double,
+            offset_order: 0,
         }
     }
 }
@@ -295,6 +305,10 @@ fn tfi_l1(
                 *v = 0.0;
             }
         });
+    }
+    if params.offset_order > 0 {
+        assert!(params.linear && params.precision == TfiPrecision::Double, "TFI offset_order needs the linear data term in double precision");
+        return tfi_offset(&rdf, &mask, &p, n_std, &dk, &wg, grid, ppm_to_rad, params, progress);
     }
     if params.precision == TfiPrecision::Single {
         return tfi_single(&rdf, &mask, &p, n_std, &dk, &wg, grid, ppm_to_rad, params, progress);
@@ -422,6 +436,187 @@ fn tfi_l1(
     // x = P(x)/(2*pi*delta_TE*CF)*1e6.*Mask
     par_update(&mut x, |i, v| *v = if mask[i] { p[i] * *v / ppm_to_rad } else { 0.0 });
     x
+}
+
+/// Monomials of degree at most `order` of the voxel coordinates, on the mask's voxels only
+/// (centred on the mask's centroid, scaled by its largest extent, each column then scaled to unit
+/// RMS over the mask): the columns of `B` in [`TfiParams::offset_order`].
+fn offset_basis(mask_idx: &[usize], dims: (usize, usize, usize), vs: [f64; 3], order: usize) -> Vec<Vec<f64>> {
+    let (nx, ny, _) = dims;
+    let xyz = |i: usize| [(i % nx) as f64 * vs[0], ((i / nx) % ny) as f64 * vs[1], (i / (nx * ny)) as f64 * vs[2]];
+    let nm = mask_idx.len() as f64;
+    let mut c = [0.0; 3];
+    for &i in mask_idx {
+        let p = xyz(i);
+        (0..3).for_each(|a| c[a] += p[a] / nm);
+    }
+    let s = mask_idx.iter().map(|&i| {
+        let p = xyz(i);
+        (0..3).map(|a| (p[a] - c[a]).abs()).fold(0.0, f64::max)
+    }).fold(0.0, f64::max).max(1e-12);
+    let mut cols = Vec::new();
+    for deg in 0..=order {
+        for i in 0..=deg {
+            for j in 0..=deg - i {
+                let k = deg - i - j;
+                let mut col: Vec<f64> = mask_idx.iter().map(|&q| {
+                    let p = xyz(q);
+                    let u = [(p[0] - c[0]) / s, (p[1] - c[1]) / s, (p[2] - c[2]) / s];
+                    u[0].powi(i as i32) * u[1].powi(j as i32) * u[2].powi(k as i32)
+                }).collect();
+                let rms = (col.iter().map(|v| v * v).sum::<f64>() / nm).sqrt().max(1e-12);
+                col.iter_mut().for_each(|v| *v /= rms);
+                cols.push(col);
+            }
+        }
+    }
+    cols
+}
+
+/// [`tfi_l1`]'s double-precision linear solve with the polynomial offset term of
+/// [`TfiParams::offset_order`]: the unknowns are `[y; c]`, the model `D P y + B c`, and `c` has no
+/// regularisation. Gauss-Newton, CG and MERIT are otherwise `tfi_l1`'s.
+#[allow(clippy::too_many_arguments)]
+fn tfi_offset(
+    rdf: &[f64],
+    mask: &[bool],
+    p: &[f64],
+    mut n_std: Vec<f64>,
+    dk: &[f64],
+    wg: &[Vec<f64>; 3],
+    grid: &Grid,
+    ppm_to_rad: f64,
+    params: &TfiParams,
+    mut progress: impl FnMut(usize, usize),
+) -> Vec<f64> {
+    let n = grid.n_total();
+    let vs = [grid.vsx(), grid.vsy(), grid.vsz()];
+    let dims = grid.dims;
+    let mut fft = Fft3dWorkspace::new(grid.nx(), grid.ny(), grid.nz());
+    let mut buf = vec![Complex64::new(0.0, 0.0); n];
+    let d: Vec<Complex64> = dk.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let mask_idx: Vec<usize> = (0..n).filter(|&i| mask[i]).collect();
+    let basis = offset_basis(&mask_idx, dims, vs, params.offset_order);
+    let nb = basis.len();
+    // B c, on the full grid (zero outside the mask)
+    let apply_b = |c: &[f64], out: &mut [f64]| {
+        out.fill(0.0);
+        for (k, col) in basis.iter().enumerate() {
+            for (q, &i) in mask_idx.iter().enumerate() {
+                out[i] += c[k] * col[q];
+            }
+        }
+    };
+    // B' v, from the mask's voxels
+    let apply_bt = |v: &[f64], out: &mut [f64]| {
+        for (k, col) in basis.iter().enumerate() {
+            out[k] = mask_idx.iter().enumerate().map(|(q, &i)| col[q] * v[i]).sum();
+        }
+    };
+
+    let mut m = vec![0.0f64; n];
+    dataterm_mask(params.data_weighting, &n_std, mask, &mut m);
+    let mut b0 = vec![0.0f64; n];
+    par_fill(&mut b0, |i| m[i] * rdf[i]);
+    let e: Vec<f64> = p.iter().map(|&v| 1e-6 * v * v).collect();
+    let lambda2 = 2.0 * params.lambda;
+
+    let mut x = vec![0.0f64; n];
+    let mut c = vec![0.0f64; nb];
+    let mut px = vec![0.0f64; n];
+    let mut pq = vec![0.0f64; n];
+    let mut wvw = [vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]];
+    let mut g = [vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]];
+    let mut w2 = vec![0.0f64; n];
+    let mut t = vec![0.0f64; n];
+    let mut off = vec![0.0f64; n];
+    let mut s = vec![0.0f64; n];
+    let mut rv = vec![0.0f64; n];
+    let mut bx = vec![0.0f64; n];
+    let mut b = vec![0.0f64; n + nb];
+    let mut bc = vec![0.0f64; nb];
+    let mut cg = CgBuffers::new(n + nb);
+    let total = params.max_iter * params.cg_max_iter;
+    let mut res_norm_ratio = f64::INFINITY;
+    let mut iter = 0;
+    while res_norm_ratio > params.tol && iter < params.max_iter {
+        iter += 1;
+        // model D P x + B c
+        par_fill(&mut px, |i| p[i] * x[i]);
+        dconv(&px, &d, &mut fft, &mut buf, &mut t);
+        apply_b(&c, &mut off);
+        fgrad(&px, dims, vs, &mut g);
+        for k in 0..3 {
+            let (wgc, gc) = (&wg[k], &g[k]);
+            par_fill(&mut wvw[k], |i| {
+                let u = wgc[i] * gc[i];
+                wgc[i] * wgc[i] / (u * u + e[i]).sqrt()
+            });
+        }
+        par_fill(&mut w2, |i| m[i] * m[i]);
+        // rv = m.*(m.*(D P x + B c) - b0); b = -[PH(reg(P x)) + 2λ PH(Dconv(rv)); 2λ B' rv]
+        par_fill(&mut rv, |i| m[i] * (m[i] * (t[i] + off[i]) - b0[i]));
+        dconv(&rv, &d, &mut fft, &mut buf, &mut t);
+        reg(&px, &wvw, dims, vs, &mut bx);
+        apply_bt(&rv, &mut bc);
+        for i in 0..n {
+            b[i] = -(p[i] * bx[i] + lambda2 * p[i] * t[i]);
+        }
+        for k in 0..nb {
+            b[n + k] = -lambda2 * bc[k];
+        }
+
+        // A [dy; dc] = [PH(reg(P dy)) + 2λ PH(Dconv(w2.*(Dconv(P dy) + B dc))); 2λ B'(w2.*(...))]
+        let base = (iter - 1) * params.cg_max_iter;
+        cgsolve(
+            |q: &[f64], out: &mut [f64]| {
+                let (qy, qc) = q.split_at(n);
+                par_fill(&mut pq, |i| p[i] * qy[i]);
+                reg(&pq, &wvw, dims, vs, &mut out[..n]);
+                dconv(&pq, &d, &mut fft, &mut buf, &mut s);
+                apply_b(qc, &mut off);
+                par_update(&mut s, |i, v| *v = w2[i] * (*v + off[i]));
+                apply_bt(&s, &mut out[n..]);
+                out[n..].iter_mut().for_each(|v| *v *= lambda2);
+                dconv(&s, &d, &mut fft, &mut buf, &mut t);
+                par_update(&mut out[..n], |i, v| *v = p[i] * *v + lambda2 * p[i] * t[i]);
+            },
+            &b, params.cg_tol, params.cg_max_iter, &mut cg,
+            |k| progress(base + k, total),
+        );
+        let (dy, dc) = cg.x.split_at(n);
+        let ndx = dy.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let nrm_x = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        res_norm_ratio = ndx / nrm_x;
+        par_update(&mut x, |i, v| *v += dy[i]);
+        c.iter_mut().zip(dc).for_each(|(v, d)| *v += d);
+
+        if params.merit {
+            par_fill(&mut px, |i| p[i] * x[i]);
+            dconv(&px, &d, &mut fft, &mut buf, &mut t);
+            apply_b(&c, &mut off);
+            let wres: Vec<f64> = mask_idx.iter().map(|&i| m[i] * (t[i] + off[i]) - b0[i]).collect();
+            let mean = wres.iter().sum::<f64>() / wres.len() as f64;
+            let a: Vec<f64> = wres.iter().map(|&v| (v - mean).abs()).collect();
+            let am = a.iter().sum::<f64>() / a.len() as f64;
+            let sd = (a.iter().map(|v| (v - am).powi(2)).sum::<f64>() / (a.len() as f64 - 1.0)).sqrt();
+            let factor = sd * 6.0;
+            for (q, &i) in mask_idx.iter().enumerate() {
+                let r = (a[q] / factor).max(1.0);
+                n_std[i] *= r * r;
+            }
+            dataterm_mask(params.data_weighting, &n_std, mask, &mut m);
+            par_fill(&mut b0, |i| m[i] * rdf[i]);
+        }
+    }
+    progress(total, total);
+    if let Ok(path) = std::env::var("QSMRS_TFI_OFFSET_OUT") {
+        // prototype diagnostic: the fitted offset field in ppm, raw little-endian f64
+        apply_b(&c, &mut off);
+        let raw: Vec<u8> = off.iter().flat_map(|v| (v / ppm_to_rad).to_le_bytes()).collect();
+        std::fs::write(path, raw).expect("write offset");
+    }
+    (0..n).map(|i| if mask[i] { p[i] * x[i] / ppm_to_rad } else { 0.0 }).collect()
 }
 
 /// [`tfi_l1`] in MATLAB's single precision ([`TfiPrecision::Single`]): `MEDI_L1.m` line for line
