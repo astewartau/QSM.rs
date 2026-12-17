@@ -440,7 +440,8 @@ fn tfi_l1(
 
 /// Monomials of degree at most `order` of the voxel coordinates, on the mask's voxels only
 /// (centred on the mask's centroid, scaled by its largest extent, each column then scaled to unit
-/// RMS over the mask): the columns of `B` in [`TfiParams::offset_order`].
+/// norm over the mask, so that the offset's share of the CG residual is that of one voxel and CG
+/// does not stop once `c` fits): the columns of `B` in [`TfiParams::offset_order`].
 fn offset_basis(mask_idx: &[usize], dims: (usize, usize, usize), vs: [f64; 3], order: usize) -> Vec<Vec<f64>> {
     let (nx, ny, _) = dims;
     let xyz = |i: usize| [(i % nx) as f64 * vs[0], ((i / nx) % ny) as f64 * vs[1], (i / (nx * ny)) as f64 * vs[2]];
@@ -464,8 +465,8 @@ fn offset_basis(mask_idx: &[usize], dims: (usize, usize, usize), vs: [f64; 3], o
                     let u = [(p[0] - c[0]) / s, (p[1] - c[1]) / s, (p[2] - c[2]) / s];
                     u[0].powi(i as i32) * u[1].powi(j as i32) * u[2].powi(k as i32)
                 }).collect();
-                let rms = (col.iter().map(|v| v * v).sum::<f64>() / nm).sqrt().max(1e-12);
-                col.iter_mut().for_each(|v| *v /= rms);
+                let norm = col.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+                col.iter_mut().for_each(|v| *v /= norm);
                 cols.push(col);
             }
         }
