@@ -3264,7 +3264,8 @@ mod tests {
                 c.facts.b0_direction = b0;
             }).ids().into_iter().filter(|id| id.contains("space")).collect()
         };
-        let tilted = Some((0.0, 10f64.to_radians().sin(), 10f64.to_radians().cos()));
+        let ten = (0.0, 10f64.to_radians().sin(), 10f64.to_radians().cos());
+        let tilted = Some(ten);
         let slight = Some((0.0, 0.3f64.to_radians().sin(), 0.3f64.to_radians().cos()));
         assert_eq!(fired(false, K::ImageSpace, tilted), ["pdf.space-oblique"]);
         assert!(fired(false, K::KSpace, tilted).is_empty());
@@ -3281,7 +3282,7 @@ mod tests {
             voxel_size: (1.0, 1.0, 1.0),
             echo_times: vec![0.005],
             field_strength: 3.0,
-            b0_direction: tilted.unwrap(),
+            b0_direction: ten,
             slice_geometry: None,
             affine: None,
         };
