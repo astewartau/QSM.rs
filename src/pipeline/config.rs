@@ -751,9 +751,17 @@ pub struct BgRemovalConfig {
     /// defaults. χ XSIM, then NRMSE (both demeaned in the mask), against the true χ, without and
     /// with order 3:
     ///
-    /// MEASUREMENTS
+    /// | method | echo 1 (4 ms) | echo 2 (12 ms) | 4 echoes (no φ0) |
+    /// |---|---|---|---|
+    /// | PDF | 0.044, 443 % → 0.069, 279 % | 0.136, 181 % → 0.180, 142 % | 0.310, 102 % → 0.293, 103 % |
+    /// | iSMV | 0.034, 364 % → 0.130, 104 % | 0.114, 138 % → 0.208, 82 % | 0.251, 74 % → 0.228, 78 % |
+    /// | LBV | 0.043, 425 % → 0.172, 119 % | 0.139, 158 % → 0.285, 85 % | 0.297, 83 % → 0.290, 84 % |
     ///
-    /// The `bgremove.single-echo-offset` rule proposes order 3 with one echo and PDF, iSMV or LBV.
+    /// On one echo it roughly doubles XSIM. On a field with no φ0 it costs 0.007 to 0.023 XSIM:
+    /// iSMV and LBV leave a low-order residual of their own, and the fit also takes out the
+    /// lowest-order part of the brain's own field. That trade-off is why it is off by default and
+    /// proposed only for single-echo field maps: the `bgremove.single-echo-offset` rule proposes
+    /// order 3 with one echo and PDF, iSMV or LBV. Lower orders were not measured here.
     pub offset_order: usize,
 }
 

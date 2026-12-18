@@ -1754,8 +1754,8 @@ pub static RULES: &[Rule] = &[
         basis: Basis::Measured,
         reason: "A single echo's field keeps the echo's initial phase, which PDF, iSMV and LBV leave \
                  in the local field and the inversion turns into a smooth bright or dark centre in χ. \
-                 Removing a cubic from the local field took it out on the simulated head, where one \
-                 echo's XSIM with PDF went from REASON_FROM to REASON_TO",
+                 Removing a cubic from the local field took most of it out on the simulated head, \
+                 where one echo's XSIM rose from 0.11–0.14 to 0.18–0.29",
         source: "QSM.rs BgRemovalConfig::offset_order docs",
     },
     // The complex fit runs no offset removal; with bipolar correction on it is MEDI's bipolar fit.
