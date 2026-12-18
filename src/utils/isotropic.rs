@@ -68,9 +68,7 @@ use crate::grid::Grid;
 /// | QSMnet | 0.6 % → 0.5 % | 0.73 → 0.85 |
 /// | MoDL-QSM | 0.6 % → 0.5 % | 0.81 → 0.83 |
 /// | QSMGAN | 0.7 % → 0.7 % (lower, under 0.05 %) | 0.72 → 0.72 |
-///
-/// The same pattern held on in-vivo 1×1×2 mm and 0.75×0.75×1 mm scans: with the step, every
-/// network came back to its level on the same subject's 1 mm scan.
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IsotropicResampling {
     /// Run on an isotropic grid at the finest voxel size when the grid is anisotropic, and take the
