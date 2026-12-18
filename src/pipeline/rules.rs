@@ -291,6 +291,10 @@ pub enum Fact {
     /// spaced (each spacing within 0.02 ms of the first), so MEDI's complex fit runs
     /// `Fit_ppm_complex_TE` ([`crate::utils::fit_ppm_complex_te`]). From [`ScanFacts::echo_times`].
     UnevenEchoSpacing,
+    /// Whether B0 is oblique to the voxel grid by `PDF.m`'s test, `norm(B0_dir, 1) >= 1.01` on the
+    /// unit direction ([`b0_is_oblique`](crate::bgremove::b0_is_oblique)): exactly when `PDF.m`
+    /// uses the kernel its `space` names. From [`ScanFacts::b0_direction`].
+    ObliqueB0,
 }
 
 /// A scanner manufacturer, as far as a rule distinguishes them.
@@ -487,6 +491,8 @@ pub struct ScanFacts {
     pub manufacturer: Option<Manufacturer>,
     /// Echo times in seconds, in acquisition order.
     pub echo_times: Option<Vec<f64>>,
+    /// B0 direction in voxel coordinates ([`ScanMetadata::b0_direction`](super::config::ScanMetadata::b0_direction)).
+    pub b0_direction: Option<(f64, f64, f64)>,
     pub target: Target,
 }
 
@@ -501,6 +507,7 @@ impl ScanFacts {
             dims: Some(m.dims),
             manufacturer: None,
             echo_times: Some(m.echo_times.clone()),
+            b0_direction: Some(m.b0_direction),
             target,
         }
     }
@@ -534,6 +541,7 @@ impl ScanFacts {
             Fact::UnevenEchoSpacing => self.echo_times.as_ref().map(|te| {
                 Current::Bool(te.len() >= 3 && crate::fieldmap::echo_spacing_problem(te).is_some())
             }),
+            Fact::ObliqueB0 => self.b0_direction.map(|b| Current::Bool(crate::bgremove::b0_is_oblique(b))),
         }
     }
 }
@@ -605,6 +613,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("bg_removal.resharp.radius", "RESHARP's kernel radius, mm; only with RESHARP"),
     ("bg_removal.resharp.max_iter", "RESHARP's cgs iteration cap; only with RESHARP"),
     ("bg_removal.pdf.n_cg", "PDF's CG iteration cap (PdfParams::n_cg); only with PDF"),
+    ("bg_removal.pdf.space", "PDF's dipole kernel for a B0 oblique to the voxel grid: kspace or imagespace (DipoleKernelSpace::id); only with PDF"),
     ("bg_removal.iharperella.rim", "iHARPERELLA's boundary-rim rule: sti or whole (HarperellaRim::id); only with iHARPERELLA"),
     ("bg_removal.lbv.tol", "LBV's coarsest-grid stopping tolerance, radians over the echo spacing (LbvParams::tol); only with LBV"),
     ("inversion.algorithm", "Dipole inversion (InversionAlgorithm::id)"),
@@ -904,6 +913,7 @@ pub fn current(input: &RuleInput, facts: &ScanFacts, setting: &str) -> Option<Ve
         "bg_removal.resharp.radius" => gated(resharp, Current::Number(c.bg_removal.resharp.radius)),
         "bg_removal.resharp.max_iter" => gated(resharp, Current::Number(c.bg_removal.resharp.max_iter as f64)),
         "bg_removal.pdf.n_cg" => gated(pdf, Current::Number(c.bg_removal.pdf.n_cg as f64)),
+        "bg_removal.pdf.space" => gated(pdf, Current::Choice(c.bg_removal.pdf.space.id())),
         "bg_removal.lbv.tol" => gated(lbv, Current::Number(c.bg_removal.lbv.tol)),
         "bg_removal.iharperella.rim" => gated(
             bg(super::config::BgRemovalAlgorithm::Iharperella),
@@ -1101,6 +1111,8 @@ const fn not_manufacturer(values: &'static [Value]) -> Condition {
 const ON_WASM: Condition = C::Fact { fact: Fact::Target, is: Test::OneOf { values: &[Choice("wasm")] } };
 const MULTI_ECHO: Condition = fact_at_least(Fact::EchoCount, 2.0);
 const UNEVEN_ECHOES: Condition = C::Fact { fact: Fact::UnevenEchoSpacing, is: Test::OneOf { values: &[Bool(true)] } };
+/// B0 oblique to the voxel grid, by `PDF.m`'s test (`Fact::ObliqueB0`).
+const OBLIQUE_B0: Condition = C::Fact { fact: Fact::ObliqueB0, is: Test::OneOf { values: &[Bool(true)] } };
 /// The field strength from which `decompose.unwrap-7t` and `decompose.chi-bound-7t` fire: 7 T scanners, including those that
 /// report 6.98 T (Siemens), and nothing at 3 T or below.
 const DECOMPOSE_UNWRAP_FROM_T: f64 = 6.5;
@@ -2091,6 +2103,11 @@ pub static RULES: &[Rule] = &[
         source: "QSM.rs PdfParams::n_cg docs (travelling-head scans and the simulated head, \
                  2026-11-09); PDF.m default n_CG 30, MEDI toolbox 2024.11.26",
     },
+    discourage("pdf.space-oblique", &[bg(PDF), OBLIQUE_B0], "bg_removal.pdf.space",
+        &[Choice("imagespace")], Choice("kspace"), Basis::Measured,
+        "With B0 oblique to the voxel grid, PDF's image-space dipole kernel fits a different background than the k-space kernel. On the simulated head tilted 10° and 30°, the k-space kernel's local field and susceptibility were much closer to the truth",
+        "QSM.rs PdfParams::space docs (QSM-CI simulated head resampled onto tilted grids, \
+         test_bgremove_pdf_oblique); PDF.m:32-34,81-85, MEDI toolbox 2024.11.26"),
     // A settings file from before the multigrid port can hold the SOR solver's 1e-6, a relative
     // tolerance; the setting is kept as given and this suggests LBV.m's own (QSM.rs#406).
     reference("lbv.tolerance", &[bg(LBV)], "bg_removal.lbv.tol", &[Number(0.01)],
@@ -2169,6 +2186,14 @@ pub static RULES: &[Rule] = &[
         "bg_removal.algorithm", PDF,
         "MEDI's pipeline inverts the PDF local field",
         "MEDI toolbox 2024.11.26 README.m:124,144"),
+    // Triggered by MEDI, so the MEDI toolbox pipeline keeps PDF.m's kernel; `pdf.space-oblique`
+    // (triggered by PDF) still discourages it, and a host shows both (module docs, *Scoped to the
+    // triggering choice*).
+    reference("medi.pdf-imagespace",
+        &[inv(&[Choice("medi")]), method("inversion.medi.msmv", &[Bool(false)]), bg(PDF), OBLIQUE_B0],
+        "bg_removal.pdf.space", &[Choice("imagespace")],
+        "MEDI's pipeline runs PDF with its default image-space dipole kernel when B0 is oblique to the voxel grid",
+        "MEDI toolbox 2024.11.26 README.m:124 (PDF called without space); PDF.m:32-34,81-85"),
     // ---------------------------------------------------------------- MEDI-mSMV (#285)
     Rule {
         id: "medi-msmv.three-echoes",
@@ -2504,6 +2529,7 @@ mod tests {
             dims: Some((192, 256, 160)),
             manufacturer: Some(Manufacturer::Siemens),
             echo_times: Some(vec![0.004, 0.008, 0.012, 0.016]),
+            b0_direction: Some((0.0, 0.0, 1.0)),
             target: Target::Native,
         }
     }
@@ -2804,6 +2830,11 @@ mod tests {
             ("chi-sep-medi.qsm-ilsqr", Case::new(separation(S::ChiSepMedi))),
             ("chi-sep-medi.csf-r2star-nnls", Case::new(separation(S::ChiSepMedi))),
             ("medi.bg-pdf", Case::new(inversion(I::Medi))),
+            ("medi.pdf-imagespace", Case::new(|c| {
+                inversion(I::Medi)(c);
+                background(B::Pdf)(c);
+                c.facts.b0_direction = Some((0.0, 0.17, 0.98));
+            })),
             ("sti.vsharp-min-radius", Case::new(|c| { inversion(I::Ilsqr)(c); c.cfg.bg_removal.vsharp.min_radius = 1.0 })),
             ("sti.vsharp-radius-step", Case::new(|c| { inversion(I::Star)(c); c.cfg.bg_removal.vsharp.radius_step = 2.0 })),
             ("sti.ilsqr-iterations", Case::new(inversion(I::Ilsqr))),
@@ -2873,6 +2904,11 @@ mod tests {
             ("resharp.radius", Case::new(|c| { background(B::Resharp)(c); c.cfg.bg_removal.resharp.radius = 6.0 })),
             ("resharp.iterations", Case::new(|c| { background(B::Resharp)(c); c.cfg.bg_removal.resharp.max_iter = 30 })),
             ("pdf.cg-iterations", Case::new(background(B::Pdf))),
+            ("pdf.space-oblique", Case::new(|c| {
+                background(B::Pdf)(c);
+                c.cfg.bg_removal.pdf.space = crate::bgremove::DipoleKernelSpace::ImageSpace;
+                c.facts.b0_direction = Some((0.0, 0.17, 0.98));
+            })),
             ("lbv.tolerance", Case::new(|c| { background(B::Lbv)(c); c.cfg.bg_removal.lbv.tol = 1e-6 })),
             ("ismv-qsmjl.tolerance", Case::new(|c| { background(B::Ismv)(c); c.cfg.bg_removal.ismv.variant = crate::bgremove::IsmvVariant::QsmJl })),
             ("ismv-qsmjl.max-iterations", Case::new(|c| { background(B::Ismv)(c); c.cfg.bg_removal.ismv.variant = crate::bgremove::IsmvVariant::QsmJl })),
@@ -3207,6 +3243,51 @@ mod tests {
         assert_eq!(RomeoParams::romeo_cli().weights_id(), "romeo3");
         assert_eq!(RomeoParams::default().weights_id(), "romeo4");
         assert_eq!(RomeoParams { mag_weight: true, ..RomeoParams::default() }.weights_id(), "custom");
+    }
+
+    /// PDF's kernel on an oblique B0: the default is the k-space kernel; the image-space kernel
+    /// is discouraged only when B0 is oblique by PDF.m's own test, and MEDI's pipeline keeps it as
+    /// the authors' setting. Silent on an axial or unknown B0.
+    #[test]
+    fn pdf_discourages_the_image_space_kernel_on_an_oblique_b0() {
+        use crate::bgremove::DipoleKernelSpace as K;
+        assert_eq!(crate::bgremove::PdfParams::default().space, K::KSpace);
+        let r = RULES.iter().find(|r| r.id == "pdf.space-oblique").unwrap();
+        assert_eq!((r.strength, r.basis, r.default), (Strength::Discouraged, Basis::Measured, Choice("kspace")));
+        let fired = |medi: bool, space: K, b0: Option<(f64, f64, f64)>| -> Vec<&'static str> {
+            Case::new(|c| {
+                if medi {
+                    c.cfg.inversion.algorithm = InversionAlgorithm::Medi;
+                }
+                c.cfg.bg_removal.algorithm = BgRemovalAlgorithm::Pdf;
+                c.cfg.bg_removal.pdf.space = space;
+                c.facts.b0_direction = b0;
+            }).ids().into_iter().filter(|id| id.contains("space")).collect()
+        };
+        let tilted = Some((0.0, 10f64.to_radians().sin(), 10f64.to_radians().cos()));
+        let slight = Some((0.0, 0.3f64.to_radians().sin(), 0.3f64.to_radians().cos()));
+        assert_eq!(fired(false, K::ImageSpace, tilted), ["pdf.space-oblique"]);
+        assert!(fired(false, K::KSpace, tilted).is_empty());
+        for b0 in [Some((0.0, 0.0, 1.0)), slight, None] {
+            assert!(fired(false, K::ImageSpace, b0).is_empty(), "{b0:?}");
+            assert!(fired(true, K::KSpace, b0).is_empty(), "{b0:?}");
+        }
+        // Under MEDI, one finding either way: the authors' kernel, or the discouragement of it.
+        assert_eq!(fired(true, K::KSpace, tilted), ["medi.pdf-imagespace"]);
+        assert_eq!(fired(true, K::ImageSpace, tilted), ["pdf.space-oblique"]);
+        // The fact comes from ScanMetadata's B0 direction.
+        let meta = crate::pipeline::config::ScanMetadata {
+            dims: (8, 8, 8),
+            voxel_size: (1.0, 1.0, 1.0),
+            echo_times: vec![0.005],
+            field_strength: 3.0,
+            b0_direction: tilted.unwrap(),
+            slice_geometry: None,
+            affine: None,
+        };
+        let facts = ScanFacts::from_metadata(&meta, Target::Native);
+        let cfg = QsmPipelineConfig::default();
+        assert_eq!(facts.fact(Fact::ObliqueB0, &RuleInput::pipeline(&cfg)), Some(Current::Bool(true)));
     }
 
     /// PDF's iteration count: the default is PDF.m's 30, and 300 (or more) is a measured

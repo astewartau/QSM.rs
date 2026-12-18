@@ -22,9 +22,10 @@
 //!   [`PdfParams::n_cg`]), stopping when the relative residual falls below
 //!   `tol · ||D W outside the mask|| / ||M_bg D W² f||` with `tol` = 0.1;
 //! - the dipole kernel is `dipole_kernel.m`'s k-space kernel when B0 is along an axis
-//!   (`norm(B0_dir, 1) < 1.01`). For an oblique B0 it is the kernel named by `space`, by default
-//!   `dipole_kernel.m`'s `'imagespace'` kernel, the FFT of the sampled dipole field
-//!   `(3 (r·B0)² − |r|²) / (4π |r|⁵)` (0 at r = 0).
+//!   (`norm(B0_dir, 1) < 1.01`, PDF.m:81; [`b0_is_oblique`]). For an oblique B0 it is the kernel
+//!   named by `space` (PDF.m:84): `dipole_kernel.m`'s analytic k-space kernel (QSM.rs's default,
+//!   see *Deviations*) or its `'imagespace'` kernel (`PDF.m`'s default), the FFT of the sampled
+//!   dipole field `(3 (r·B0)² − |r|²) / (4π |r|⁵)` (0 at r = 0).
 //!
 //! # Units and the noise map
 //! Like the other background removals, `pdf` takes the total field in ppm and returns the local
@@ -36,8 +37,20 @@
 //! ([`fit_ppm_complex_noise`](crate::utils::fit_ppm_complex_noise), radians over the echo
 //! spacing); divide it by `2π · γ · B0 · ΔTE · 1e-6` for ppm, as the pipeline does.
 //!
-//! # Deviation from `PDF.m`
-//! With `n_pad = 0`, an axis with an odd number of voxels is not padded to an even size, and
+//! # Deviations from `PDF.m`
+//! **The k-space kernel for an oblique B0.** `PDF.m` switches to its image-space kernel whenever
+//! B0 is not along a voxel axis (its `space` argument defaults to `'imagespace'`, PDF.m:32-34).
+//! QSM.rs uses the analytic k-space kernel there by default, the kernel `PDF.m` itself uses for an
+//! axial B0, and keeps the image-space kernel as `space = ImageSpace` for parity (CONTRIBUTING
+//! principle 3). The image-space kernel is the Fourier transform of the dipole field sampled on
+//! the padded box, which differs from the continuous dipole response at low spatial frequencies
+//! (its value at k = 0 is the sum of the sampled field over the box, where the k-space kernel's is
+//! 0), so the background it fits differs too. On QSM-CI's simulated head resampled onto grids
+//! tilted to B0, the k-space kernel's local field and χ are much closer to the truth (see
+//! [`PdfParams::space`] for the numbers). With B0 along an axis both settings run the k-space
+//! kernel, so axial scans give the same bits as before.
+//!
+//! **Odd axes without padding.** With `n_pad = 0`, an axis with an odd number of voxels is not padded to an even size, and
 //! `dipole_kernel.m` then builds its grid as `-N/2:N/2-1`, half a voxel off the sample points.
 //! `pdf` uses the kernel centred on the voxel grid instead. With `n_pad > 0` (the default)
 //! every axis is even and the kernels are `dipole_kernel.m`'s.
@@ -77,8 +90,10 @@
 //! # Pipeline rules
 //!
 //! The facts above that a configuration can depart from are published as rules in
-//! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `pdf.mask-bet`, `pdf.field-complex-fit`, and the measured suggestion `pdf.cg-iterations`
-//! (see [`PdfParams::n_cg`]).
+//! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `pdf.mask-bet`, `pdf.field-complex-fit`, the measured suggestion `pdf.cg-iterations`
+//! (see [`PdfParams::n_cg`]), and on an oblique B0 the measured `pdf.space-oblique` (the
+//! image-space kernel discouraged; see [`PdfParams::space`]). MEDI's pipeline keeps `PDF.m`'s
+//! image-space kernel as the authors' setting, `medi.pdf-imagespace`.
 
 use num_complex::Complex64;
 use crate::error::{check_len, InputError};
@@ -91,11 +106,34 @@ use crate::Grid;
 #[cfg_attr(feature = "introspection", derive(serde::Serialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DipoleKernelSpace {
-    /// The FFT of the dipole field sampled on the voxel grid (`'imagespace'`)
+    /// The analytic k-space kernel `1/3 − (k·B0)²/|k|²` (`'kspace'`). QSM.rs's default (see
+    /// [`PdfParams::space`]).
     #[default]
-    ImageSpace,
-    /// The analytic k-space kernel `1/3 − (k·B0)²/|k|²` (`'kspace'`)
     KSpace,
+    /// The FFT of the dipole field sampled on the voxel grid (`'imagespace'`), `PDF.m`'s default
+    ImageSpace,
+}
+
+impl DipoleKernelSpace {
+    /// Stable id, `PDF.m`'s name for it: `"kspace"` or `"imagespace"` (the pipeline rules'
+    /// `bg_removal.pdf.space`).
+    pub fn id(self) -> &'static str {
+        match self {
+            DipoleKernelSpace::KSpace => "kspace",
+            DipoleKernelSpace::ImageSpace => "imagespace",
+        }
+    }
+}
+
+/// Whether `PDF.m` treats B0 as oblique and so uses the kernel named by `space`:
+/// `norm(B0_dir, 1) >= 1.01` (PDF.m:81), here after normalising `bdir`. False for a direction
+/// with no length or not finite.
+pub fn b0_is_oblique(bdir: (f64, f64, f64)) -> bool {
+    let norm = (bdir.0 * bdir.0 + bdir.1 * bdir.1 + bdir.2 * bdir.2).sqrt();
+    if !(norm.is_finite() && norm > 0.0) {
+        return false;
+    }
+    (bdir.0.abs() + bdir.1.abs() + bdir.2.abs()) / norm >= 1.01
 }
 
 /// PDF parameters (`PDF.m` defaults)
@@ -133,7 +171,23 @@ pub struct PdfParams {
     /// 300 costs about 30 s more per 1 mm whole-brain scan. The mSMV authors run 100 (with
     /// `tol` 0; see the module docs, Reference pipeline).
     pub n_cg: usize,
-    /// Kernel for an oblique B0 (`space`)
+    /// Kernel for an oblique B0 (`space`; [`b0_is_oblique`]), by default the k-space kernel.
+    /// `PDF.m` defaults to `'imagespace'` (PDF.m:32-34; MEDI's `README.m:124` pipeline passes no
+    /// `space`), which [`DipoleKernelSpace::ImageSpace`] reproduces for parity; the k-space
+    /// default is a deviation (module docs, *Deviations*). With B0 along an axis this setting
+    /// has no effect.
+    ///
+    /// Measured on QSM-CI's simulated head (QSM Challenge 2.0, B0 along z): its total field,
+    /// mask, true local field and χ resampled onto grids rotated about the x axis, so B0 is
+    /// oblique to the voxel grid, then PDF at its other defaults and RTS
+    /// (`test_bgremove_pdf_oblique`, CI run of PR astewartau/QSM.rs#514):
+    ///
+    /// MEASUREMENT_TABLE
+    ///
+    /// So `imagespace` on an oblique B0 is discouraged (rule `pdf.space-oblique`). The MEDI
+    /// toolbox pipeline keeps it as the authors' setting (rule `medi.pdf-imagespace`, triggered by
+    /// MEDI), so that pipeline still runs `PDF.m`'s kernel on an oblique scan, with
+    /// `pdf.space-oblique` offered beside it.
     pub space: DipoleKernelSpace,
     /// Zero padding around the mask's bounding box (`n_pad`), in voxels per axis; 0 runs on the
     /// full volume. 1 is refused, as `PDF.m` cannot run with it on odd extents.
@@ -142,7 +196,7 @@ pub struct PdfParams {
 
 impl Default for PdfParams {
     fn default() -> Self {
-        Self { tol: 0.1, n_cg: 30, space: DipoleKernelSpace::ImageSpace, n_pad: 40 }
+        Self { tol: 0.1, n_cg: 30, space: DipoleKernelSpace::KSpace, n_pad: 40 }
     }
 }
 
@@ -237,8 +291,7 @@ pub fn pdf(
     let w_var: Vec<f64> = w.iter().map(|&v| v * v).collect();
 
     let pgrid = Grid::new(mx, my, mz, grid.vsx(), grid.vsy(), grid.vsz());
-    let oblique = b.0.abs() + b.1.abs() + b.2.abs() >= 1.01;
-    let d: Vec<Complex64> = if oblique && params.space == DipoleKernelSpace::ImageSpace {
+    let d: Vec<Complex64> = if b0_is_oblique(b) && params.space == DipoleKernelSpace::ImageSpace {
         image_space_dipole_kernel(&pgrid, b)
     } else {
         dipole_kernel(&pgrid, b).into_iter().map(|v| Complex64::new(v, 0.0)).collect()
@@ -577,6 +630,27 @@ mod tests {
         assert_eq!(maxdiff(&run(axial, DipoleKernelSpace::ImageSpace), &run(axial, DipoleKernelSpace::KSpace)), 0.0);
         let tilted = (0.1, 0.0, 1.0);
         assert!(maxdiff(&run(tilted, DipoleKernelSpace::ImageSpace), &run(tilted, DipoleKernelSpace::KSpace)) > 1e-6);
+    }
+
+    #[test]
+    fn oblique_is_pdf_m_s_one_norm_test() {
+        assert!(!b0_is_oblique((0.0, 0.0, 1.0)));
+        assert!(!b0_is_oblique((0.0, -2.0, 0.0)));
+        assert!(!b0_is_oblique((0.0, 0.0, 0.0)));
+        // 1.01 in the 1-norm is about 0.57° from an axis in one plane
+        let tilt = |deg: f64| (0.0, deg.to_radians().sin(), deg.to_radians().cos());
+        assert!(!b0_is_oblique(tilt(0.5)));
+        assert!(b0_is_oblique(tilt(0.6)));
+        assert!(b0_is_oblique((0.1, 0.2, 0.97)));
+        // the length does not matter
+        assert_eq!(b0_is_oblique((0.0, 0.3, 3.0)), b0_is_oblique((0.0, 0.1, 1.0)));
+    }
+
+    #[test]
+    fn default_kernel_is_kspace_and_ids_are_pdf_m_s_names() {
+        assert_eq!(PdfParams::default().space, DipoleKernelSpace::KSpace);
+        assert_eq!(DipoleKernelSpace::KSpace.id(), "kspace");
+        assert_eq!(DipoleKernelSpace::ImageSpace.id(), "imagespace");
     }
 
     #[test]

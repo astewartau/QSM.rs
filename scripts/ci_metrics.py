@@ -33,7 +33,8 @@ FIELD_SHORT = ["nrmse_range", "corr", "xsim", "time_s"]
 
 LAYOUTS = {}
 for t in ["test_bgremove_sharp", "test_bgremove_resharp", "test_bgremove_vsharp",
-          "test_bgremove_vsharp_deconvolve", "test_bgremove_pdf", "test_bgremove_ismv",
+          "test_bgremove_vsharp_deconvolve", "test_bgremove_pdf", "test_bgremove_pdf_oblique",
+          "test_bgremove_ismv",
           "test_bgremove_lbv", "test_pipeline_harperella",
           "test_pipeline_iharperella", "test_pipeline_romeo_b0", "test_pipeline_unwrap_bfr_romeo",
           "test_pipeline_unwrap_bfr_laplacian_neumann", "test_pipeline_unwrap_bfr_bestpath",
