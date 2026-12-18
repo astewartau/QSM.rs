@@ -521,3 +521,129 @@ fn test_dl_synthseg_window() {
     // training contrasts, and the windowed posteriors are less certain there. A regression floor.
     assert!(mean > 0.75, "sliding window departs from the whole volume: mean structure Dice {mean:.4}");
 }
+
+/// The phantom with every two slices averaged into one: 1 × 1 × 2 mm voxels, the geometry the
+/// isotropic resampling ([`qsm_core::utils::IsotropicResampling`]) is for. Phase and magnitude
+/// are averaged as the complex signal, the maps as values; the mask keeps a voxel where both
+/// slices are in it. The last slice of an odd stack is dropped.
+struct Thick {
+    m: qsm_core::pipeline::ScanMetadata,
+    phases: Vec<Vec<f64>>,
+    mags: Vec<Vec<f64>>,
+    mask: Vec<u8>,
+    total: Vec<f64>,
+    local: Vec<f64>,
+    chi: Vec<f64>,
+}
+
+impl Thick {
+    fn of(data: &TestData) -> Self {
+        let (nx, ny, nz) = data.dims;
+        let (nz2, plane) = (nz / 2, nx * ny);
+        let pair = |v: &[f64], f: &dyn Fn(f64, f64) -> f64| -> Vec<f64> {
+            (0..nz2 * plane).map(|i| {
+                let (k, p) = (i / plane, i % plane);
+                f(v[2 * k * plane + p], v[(2 * k + 1) * plane + p])
+            }).collect()
+        };
+        let mean = |v: &[f64]| pair(v, &|a, b| 0.5 * (a + b));
+        let (mut phases, mut mags) = (Vec::new(), Vec::new());
+        for (ph, mg) in data.phase_echoes.iter().zip(&data.mag_echoes) {
+            let re: Vec<f64> = ph.iter().zip(mg).map(|(p, m)| m * p.cos()).collect();
+            let im: Vec<f64> = ph.iter().zip(mg).map(|(p, m)| m * p.sin()).collect();
+            let (re, im) = (mean(&re), mean(&im));
+            phases.push(re.iter().zip(&im).map(|(r, i)| i.atan2(*r)).collect());
+            mags.push(re.iter().zip(&im).map(|(r, i)| r.hypot(*i)).collect());
+        }
+        let m: Vec<f64> = data.mask.iter().map(|&v| f64::from(v)).collect();
+        let mask = pair(&m, &|a, b| a.min(b)).iter().map(|&v| u8::from(v > 0.0)).collect();
+        let (vx, vy, vz) = data.voxel_size;
+        Thick {
+            m: qsm_core::pipeline::ScanMetadata {
+                dims: (nx, ny, nz2),
+                voxel_size: (vx, vy, 2.0 * vz),
+                echo_times: data.echo_times.clone(),
+                field_strength: data.field_strength,
+                b0_direction: data.b0_dir,
+                slice_geometry: None,
+                affine: None,
+            },
+            phases,
+            mags,
+            mask,
+            total: mean(&data.fieldmap),
+            local: mean(&data.fieldmap_local),
+            chi: mean(&data.chi),
+        }
+    }
+}
+
+/// Run `net` on the thick phantom without and with the isotropic resampling, print both NRMSEs
+/// against the thick truth, and require the resampled one to be lower.
+fn isotropic_check(name: &str, truth: &[f64], mask: &[u8], net: impl Fn(qsm_core::utils::IsotropicResampling) -> Vec<f64>) {
+    use qsm_core::utils::IsotropicResampling as R;
+    let t = Instant::now();
+    let off = net(R::Off);
+    let iso = net(R::FinestVoxel);
+    for (v, which) in [(&off, "off"), (&iso, "isotropic")] {
+        assert!(v.iter().all(|x| x.is_finite()), "{name} ({which}) produced non-finite values");
+    }
+    let (e_off, e_iso) = (common::nrmse(&off, truth, mask), common::nrmse(&iso, truth, mask));
+    let (c_off, c_iso) = (common::correlation(&off, truth, mask), common::correlation(&iso, truth, mask));
+    println!(
+        "ISOTROPIC: {name} on 1x1x2 mm: NRMSE {:.1} % -> {:.1} %, correlation {c_off:.3} -> {c_iso:.3} ({:.0} s)",
+        100.0 * e_off, 100.0 * e_iso, t.elapsed().as_secs_f64(),
+    );
+    assert!(e_iso < e_off, "{name}: resampling to isotropic did not lower the NRMSE ({e_off:.4} -> {e_iso:.4})");
+}
+
+/// iQSM, iQSM+ and iQFM (wrapped phase in) on the phantom averaged to 1 × 1 × 2 mm.
+#[test]
+#[ignore]
+fn test_dl_isotropic_phase_networks() {
+    use qsm_core::pipeline::{run_iqfm, run_iqsm, run_iqsm_plus, QsmReference};
+    let data = TestData::load().expect("test data");
+    let th = Thick::of(&data);
+    let ph: Vec<&[f64]> = th.phases.iter().map(|v| v.as_slice()).collect();
+    let mg: Vec<&[f64]> = th.mags.iter().map(|v| v.as_slice()).collect();
+    isotropic_check("iQFM", &th.local, &th.mask, |r| {
+        run_iqfm(&ph, &mg, &th.mask, &th.m, None, Default::default(), r).expect("iqfm")
+    });
+    isotropic_check("iQSM", &th.chi, &th.mask, |r| {
+        run_iqsm(&ph, &mg, &th.mask, &th.m, QsmReference::None, None, Default::default(), r).expect("iqsm")
+    });
+    isotropic_check("iQSM+", &th.chi, &th.mask, |r| {
+        run_iqsm_plus(&ph, &mg, &th.mask, &th.m, QsmReference::None, None, r).expect("iqsm+")
+    });
+}
+
+/// BFRnet and NeXtQSM (total field in) on the phantom averaged to 1 × 1 × 2 mm.
+#[test]
+#[ignore]
+fn test_dl_isotropic_total_field_networks() {
+    use qsm_core::pipeline::{run_bg_removal, run_nextqsm, BgRemovalAlgorithm, BgRemovalConfig};
+    let data = TestData::load().expect("test data");
+    let th = Thick::of(&data);
+    isotropic_check("BFRnet", &th.local, &th.mask, |r| {
+        let config = BgRemovalConfig { algorithm: BgRemovalAlgorithm::Bfrnet, isotropic: r, ..Default::default() };
+        run_bg_removal(&th.total, &th.mask, &th.m, &config, None, &mut |_, _| {}).expect("bfrnet").local_field_ppm
+    });
+    isotropic_check("NeXtQSM", &th.chi, &th.mask, |r| {
+        run_nextqsm(&th.total, &th.mask, &th.m, None, r, &mut |_, _| {}).expect("nextqsm")
+    });
+}
+
+/// QSMnet, QSMGAN, IR2QSM and MoDL-QSM (local field in) on the phantom averaged to 1 × 1 × 2 mm.
+#[test]
+#[ignore]
+fn test_dl_isotropic_local_field_networks() {
+    use qsm_core::pipeline::{run_dipole_inversion, InversionAlgorithm as A, InversionConfig};
+    let data = TestData::load().expect("test data");
+    let th = Thick::of(&data);
+    for (name, algorithm) in [("QSMnet", A::Qsmnet), ("QSMGAN", A::Qsmgan), ("IR2QSM", A::Ir2qsm), ("MoDL-QSM", A::ModlQsm)] {
+        isotropic_check(name, &th.chi, &th.mask, |r| {
+            let config = InversionConfig { algorithm, isotropic: r, ..Default::default() };
+            run_dipole_inversion(&th.local, &th.mask, &th.m, &config, None, &mut |_, _| {}).expect(name)
+        });
+    }
+}

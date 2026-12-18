@@ -26,7 +26,11 @@
 //!   (README) — a total field in ppm; the package masks it and zero-pads to a multiple of 64
 //!   (`processing/data_loader.py`). The unwrapping method is not specified.
 //! - **Resampling:** none; the data-consistency dipole kernel uses the NIfTI voxel size
-//!   (`predict_all.py:60-61`).
+//!   (`predict_all.py:60-61`). The pipeline runner ([`run_nextqsm`](crate::pipeline::run_nextqsm))
+//!   deviates by default: on anisotropic voxels it runs on an isotropic grid at the finest voxel
+//!   size and back ([`run_isotropic`](crate::utils::run_isotropic)), because the background-removal U-Net works in voxel units and was
+//!   trained on 1 mm isotropic brains; measured in
+//!   [`IsotropicResampling`](crate::utils::IsotropicResampling). `Off` keeps the original's grid.
 //! - **Padding:** an odd axis gets one zero voxel in front, then each axis is padded equally on
 //!   both sides to a multiple of 64 (`tf_utils/misc.py` `add_padding`/`remove_padding`).
 //!

@@ -25,7 +25,10 @@
 //! - **Resolution:** "we have only evaluated testing datasets with 1 mm³ isotropic image resolution
 //!   since this matches the training datasets. BFRnet's application on total field maps of other
 //!   image resolutions may need retraining" (Discussion). The authors' `BFRnet_demo.m` does not
-//!   resample.
+//!   resample. The pipeline ([`BgRemovalConfig::isotropic`](crate::pipeline::BgRemovalConfig::isotropic))
+//!   deviates by default: on anisotropic voxels it runs BFRnet on an isotropic grid at the finest
+//!   voxel size and back ([`run_isotropic`](crate::utils::run_isotropic)); measured in [`IsotropicResampling`](crate::utils::IsotropicResampling).
+//!   `Off` keeps the original's grid.
 //!
 //! # Agreement with the original
 //!

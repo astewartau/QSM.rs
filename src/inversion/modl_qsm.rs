@@ -35,8 +35,10 @@
 //!
 //! `model_test` requires an isotropic 1 mm grid with even dimensions (odd dims are
 //! cropped, non-unit voxels are k-space interpolated to 1 mm before inference). The
-//! Rust glue therefore assumes 1 mm even-dimension input (the QSM-CI/dev grid);
-//! callers needing resampling should do so upstream. Weights are not bundled; the
+//! Rust glue therefore assumes 1 mm even-dimension input (the QSM-CI/dev grid). The pipeline
+//! ([`InversionConfig::isotropic`](crate::pipeline::InversionConfig::isotropic), on by default)
+//! resamples anisotropic voxels to an isotropic grid at the finest voxel size and back ([`run_isotropic`](crate::utils::run_isotropic)):
+//! linearly, not by k-space, and not to 1 mm, so it differs from `inter_data` on non-1 mm data. Weights are not bundled; the
 //! caller passes `modl-qsm.onnx`.
 //!
 //! # Parity

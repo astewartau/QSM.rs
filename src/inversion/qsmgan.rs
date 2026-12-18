@@ -25,8 +25,10 @@
 //! - **Phase processing:** Laplacian unwrapping, FSL BET mask from magnitude, V-SHARP.
 //! - **Resampling:** patient data acquired at 0.8×0.8×1 mm were resampled to 0.8 mm isotropic
 //!   (paper); the authors' `utils/data.py:201,221` (`QsmPatchDataHD`) zooms those scans to 0.8 mm
-//!   isotropic before the net and `predict.py:112` zooms the result back. This crate does not
-//!   resample.
+//!   isotropic before the net and `predict.py:112` zooms the result back. This function does not
+//!   resample; the pipeline ([`InversionConfig::isotropic`](crate::pipeline::InversionConfig::isotropic),
+//!   on by default) does the same on anisotropic voxels, to the finest voxel size ([`run_isotropic`](crate::utils::run_isotropic); 0.8 mm
+//!   for the authors' 0.8×0.8×1 mm scans).
 //! - **Input unit:** the README feeds SEPIA's local field; the paper and code scale it by 100
 //!   without stating its unit. This crate passes ppm (as the QSM-CI runner does).
 //!

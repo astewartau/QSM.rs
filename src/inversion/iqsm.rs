@@ -32,7 +32,10 @@
 //!   before reconstruction" (`README.md:9`; also `legacy/matlab/demo_single_echo.m:21-23`). The
 //!   MATLAB demo interpolates anisotropic data to an isotropic grid at the finest voxel size in the
 //!   complex domain (`demo_single_echo.m:52-60`). The Python `inference.py` accepts `voxel_size`
-//!   but does not resample. This crate does not resample.
+//!   but does not resample. The pipeline runners ([`run_iqsm`](crate::pipeline::run_iqsm),
+//!   [`run_iqfm`](crate::pipeline::run_iqfm)) resample by default as the MATLAB demo and iQSM+'s
+//!   code do, per echo ([`IsotropicResampling`](crate::utils::IsotropicResampling); `Off` for
+//!   parity with the Python); this function runs on the grid it is given.
 //! - **Phase masking:** the MATLAB `Save_Input.m:25` multiplies the phase by the *eroded* mask; the
 //!   Python `inference.py` does not, and neither does this crate. The 3×3×3 LoT stencil output is
 //!   multiplied by the eroded mask, so only the outermost shell of the eroded mask can differ.

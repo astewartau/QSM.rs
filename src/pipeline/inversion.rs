@@ -350,16 +350,24 @@ fn invert(
             )
         }
         InversionAlgorithm::Xqsm => run_xqsm(field_ppm, mask, &grid, config.tile, progress)?,
-        InversionAlgorithm::Qsmnet => run_qsmnet(field_ppm, mask, &grid, "qsmnet", config.tile, progress)?,
+        InversionAlgorithm::Qsmnet => crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, |f, m, g| {
+            run_qsmnet(f, m, g, "qsmnet", config.tile, progress)
+        })?,
         InversionAlgorithm::QsmnetPlus => run_qsmnet(field_ppm, mask, &grid, "qsmnet-plus", config.tile, progress)?,
         InversionAlgorithm::Qsmnetme => run_qsmnetme(field_ppm, mask, &grid, bdir, config.tile)?,
         InversionAlgorithm::Autoqsm => run_autoqsm(field_ppm, mask, &grid)?,
-        InversionAlgorithm::Qsmgan => run_qsmgan(field_ppm, mask, &grid)?,
-        InversionAlgorithm::Ir2qsm => run_ir2qsm(field_ppm, mask, &grid, config.tile, progress)?,
+        InversionAlgorithm::Qsmgan => {
+            crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, run_qsmgan)?
+        }
+        InversionAlgorithm::Ir2qsm => crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, |f, m, g| {
+            run_ir2qsm(f, m, g, config.tile, progress)
+        })?,
         InversionAlgorithm::Lpcnn => run_lpcnn(field_ppm, mask, &grid, bdir, config.tile, progress)?,
-        InversionAlgorithm::ModlQsm => run_modl_qsm(field_ppm, mask, &grid, bdir, config.tile, progress)?,
+        InversionAlgorithm::ModlQsm => crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, |f, m, g| {
+            run_modl_qsm(f, m, g, bdir, config.tile, progress)
+        })?,
         // NeXtQSM is single-step (own BFR): `field_ppm` must be the total field.
-        InversionAlgorithm::Nextqsm => run_nextqsm(field_ppm, mask, metadata, config.tile, progress)?,
+        InversionAlgorithm::Nextqsm => run_nextqsm(field_ppm, mask, metadata, config.tile, config.isotropic, progress)?,
         InversionAlgorithm::Tgv | InversionAlgorithm::Qsmart => {
             return Err(PipelineError::InvalidConfig(
                 format!("{:?} should use run_tgv or run_qsmart", config.algorithm),
@@ -515,12 +523,17 @@ fn run_xqsm(
 /// unrolled data-consistency term is an FFT dipole convolution, so a gap invalidates it as
 /// thoroughly as it does a classical inversion. See
 /// [`ScanMetadata::require_contiguous_slices`].
+///
+/// `isotropic` runs it on an isotropic grid when the voxels are anisotropic
+/// ([`run_isotropic`](crate::utils::run_isotropic); default on, a deviation from the original,
+/// which runs on the scan's grid: see [`crate::inversion::nextqsm`](mod@crate::inversion::nextqsm)).
 #[cfg(feature = "onnx")]
 pub fn run_nextqsm(
     total_field_ppm: &[f64],
     mask: &[u8],
     metadata: &ScanMetadata,
     tile: Option<(usize, usize)>,
+    isotropic: crate::utils::IsotropicResampling,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<f64>, PipelineError> {
     // Checked here rather than only in `run_dipole_inversion`, because this is also a public
@@ -537,12 +550,12 @@ pub fn run_nextqsm(
             format!("nextqsm expects 2 weight files (BFR, VJP), got {}", files.len()),
         ));
     };
-    match tile {
+    crate::utils::run_isotropic(total_field_ppm, mask, grid, isotropic, |f, m, g| match tile {
         Some((core, halo)) => crate::inversion::nextqsm_tiled(
-            total_field_ppm, mask, grid, bdir, bf, vjp, &crate::inversion::TileConfig { core, halo }, progress,
+            f, m, g, bdir, bf, vjp, &crate::inversion::TileConfig { core, halo }, progress,
         ),
-        None => crate::inversion::nextqsm(total_field_ppm, mask, grid, bdir, bf, vjp),
-    }
+        None => crate::inversion::nextqsm(f, m, g, bdir, bf, vjp),
+    })
     .map_err(|e| PipelineError::AlgorithmError(e.to_string()))
 }
 
@@ -553,6 +566,7 @@ pub fn run_nextqsm(
     _mask: &[u8],
     _metadata: &ScanMetadata,
     _tile: Option<(usize, usize)>,
+    _isotropic: crate::utils::IsotropicResampling,
     _progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<f64>, PipelineError> {
     Err(PipelineError::InvalidConfig(
@@ -775,6 +789,30 @@ const IQSM_PHASE_SIGN: f64 = -1.0;
 #[cfg(feature = "onnx")]
 const IQSM_ERODED_RAD: i32 = 3;
 
+/// A wrapped-phase network (iQSM, iQSM+, iQFM) on an isotropic grid, the iQSM+ authors' way:
+/// each echo's phase resampled ([`IsotropicPlan::phase_to_iso`](crate::utils::IsotropicPlan::phase_to_iso)),
+/// reconstructed on its own by `echo(phase, mask, grid, te)`, taken back to the scan's grid, and
+/// the echoes combined there with `weighting` and the scan's magnitudes (`run_iqsm_plus` in
+/// `sunhongfu/iQSM_Plus` `inference.py` @1ff4c1f resamples per echo, `run.py:199` combines after).
+#[cfg(feature = "onnx")]
+#[allow(clippy::too_many_arguments)]
+fn phase_network_isotropic(
+    plan: &crate::utils::IsotropicPlan,
+    phases: &[&[f64]],
+    magnitudes: &[&[f64]],
+    mask: &[u8],
+    tes: &[f64],
+    weighting: crate::inversion::IqsmEchoWeighting,
+    mut echo: impl FnMut(&[f64], &[u8], &crate::Grid, f64) -> Result<Vec<f64>, crate::models::onnx::OnnxError>,
+) -> Result<Vec<f64>, PipelineError> {
+    let iso_mask = plan.mask_to_iso(mask);
+    crate::inversion::iqsm_echo_weighting::combine_echoes(phases, magnitudes, tes, mask.len(), weighting, |phase, te| {
+        let iso = echo(&plan.phase_to_iso(phase, mask), &iso_mask, plan.grid(), te)?;
+        Ok(plan.to_scan(&iso, mask))
+    })
+    .map_err(|e: crate::models::onnx::OnnxError| PipelineError::AlgorithmError(e.to_string()))
+}
+
 /// Run iQSM single-step reconstruction from wrapped **phase** (joint unwrap +
 /// background removal + dipole inversion). Multi-echo inputs are reconstructed
 /// per echo and combined with `echo_weighting` (default (magnitude·TE)², the inverse-variance
@@ -784,7 +822,13 @@ const IQSM_ERODED_RAD: i32 = 3;
 /// `phases`/`magnitudes` are per-echo wrapped-phase / magnitude volumes (column-major);
 /// `metadata` supplies the grid, echo times, and B0. Returns susceptibility (ppm),
 /// referenced per `reference`.
+///
+/// `isotropic` runs each echo on an isotropic grid when the voxels are anisotropic, as the iQSM+
+/// authors do ([`IsotropicResampling`](crate::utils::IsotropicResampling); default on). A
+/// deviation from iQSM's Python, which runs on the scan's grid (its MATLAB demo resamples); see
+/// [`crate::inversion::iqsm`](mod@crate::inversion::iqsm).
 #[cfg(feature = "onnx")]
+#[allow(clippy::too_many_arguments)]
 pub fn run_iqsm(
     phases: &[&[f64]],
     magnitudes: &[&[f64]],
@@ -793,15 +837,26 @@ pub fn run_iqsm(
     reference: QsmReference,
     tile: Option<(usize, usize)>,
     echo_weighting: crate::inversion::IqsmEchoWeighting,
+    isotropic: crate::utils::IsotropicResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     metadata.require_contiguous_slices()?;
     let grid = metadata.grid();
     let bytes = crate::models::primary_weight("iqsm").map_err(PipelineError::InvalidConfig)?;
     let tile = tile.map(|(core, halo)| crate::inversion::TileConfig { core, halo });
-    let chi = crate::inversion::iqsm_multi_echo(
-        phases, magnitudes, mask, &grid, &metadata.echo_times,
-        metadata.field_strength, IQSM_PHASE_SIGN, IQSM_ERODED_RAD, &bytes, tile.as_ref(), echo_weighting,
-    ).map_err(|e| PipelineError::AlgorithmError(e.to_string()))?;
+    let run = |p: &[&[f64]], mg: &[&[f64]], m: &[u8], g: &crate::Grid, tes: &[f64]| {
+        crate::inversion::iqsm_multi_echo(
+            p, mg, m, g, tes, metadata.field_strength, IQSM_PHASE_SIGN, IQSM_ERODED_RAD, &bytes,
+            tile.as_ref(), echo_weighting,
+        )
+    };
+    let chi = match crate::utils::IsotropicPlan::new(&grid, isotropic) {
+        None => run(phases, magnitudes, mask, &grid, &metadata.echo_times)
+            .map_err(|e| PipelineError::AlgorithmError(e.to_string()))?,
+        Some(plan) => phase_network_isotropic(
+            &plan, phases, magnitudes, mask, &metadata.echo_times, echo_weighting,
+            |p, m, g, te| run(&[p], &[], m, g, &[te]),
+        )?,
+    };
     Ok(super::referencing::apply_reference(&chi, mask, reference))
 }
 
@@ -809,7 +864,7 @@ pub fn run_iqsm(
 pub fn run_iqsm(
     _phases: &[&[f64]], _magnitudes: &[&[f64]], _mask: &[u8],
     _metadata: &ScanMetadata, _reference: QsmReference, _tile: Option<(usize, usize)>,
-    _echo_weighting: crate::inversion::IqsmEchoWeighting,
+    _echo_weighting: crate::inversion::IqsmEchoWeighting, _isotropic: crate::utils::IsotropicResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     Err(PipelineError::InvalidConfig("iQSM requires building qsm-core with the 'onnx' feature".into()))
 }
@@ -817,6 +872,10 @@ pub fn run_iqsm(
 /// Run iQSM+ single-step reconstruction from wrapped **phase** (orientation-adaptive
 /// variant; the B0 direction is a genuine network input). See [`run_iqsm`]; the echoes are
 /// combined with (magnitude·TE)² weights, as in both of the authors' implementations.
+///
+/// `isotropic` runs each echo on an isotropic grid when the voxels are anisotropic: the authors'
+/// own step ([`IsotropicResampling`](crate::utils::IsotropicResampling); default on, `Off` only
+/// departs from them).
 #[cfg(feature = "onnx")]
 pub fn run_iqsm_plus(
     phases: &[&[f64]],
@@ -825,16 +884,27 @@ pub fn run_iqsm_plus(
     metadata: &ScanMetadata,
     reference: QsmReference,
     tile: Option<(usize, usize)>,
+    isotropic: crate::utils::IsotropicResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     metadata.require_contiguous_slices()?;
     let grid = metadata.grid();
     let bytes = crate::models::primary_weight("iqsm-plus").map_err(PipelineError::InvalidConfig)?;
     let tile = tile.map(|(core, halo)| crate::inversion::TileConfig { core, halo });
-    let chi = crate::inversion::iqsm_plus_multi_echo(
-        phases, magnitudes, mask, &grid, &metadata.echo_times,
-        metadata.field_strength, metadata.b0_direction, IQSM_PHASE_SIGN, IQSM_ERODED_RAD, &bytes,
-        tile.as_ref(),
-    ).map_err(|e| PipelineError::AlgorithmError(e.to_string()))?;
+    let run = |p: &[&[f64]], mg: &[&[f64]], m: &[u8], g: &crate::Grid, tes: &[f64]| {
+        crate::inversion::iqsm_plus_multi_echo(
+            p, mg, m, g, tes, metadata.field_strength, metadata.b0_direction, IQSM_PHASE_SIGN,
+            IQSM_ERODED_RAD, &bytes, tile.as_ref(),
+        )
+    };
+    let chi = match crate::utils::IsotropicPlan::new(&grid, isotropic) {
+        None => run(phases, magnitudes, mask, &grid, &metadata.echo_times)
+            .map_err(|e| PipelineError::AlgorithmError(e.to_string()))?,
+        Some(plan) => phase_network_isotropic(
+            &plan, phases, magnitudes, mask, &metadata.echo_times,
+            crate::inversion::IqsmEchoWeighting::MagnitudeSquaredTeSquared,
+            |p, m, g, te| run(&[p], &[], m, g, &[te]),
+        )?,
+    };
     Ok(super::referencing::apply_reference(&chi, mask, reference))
 }
 
@@ -842,6 +912,7 @@ pub fn run_iqsm_plus(
 pub fn run_iqsm_plus(
     _phases: &[&[f64]], _magnitudes: &[&[f64]], _mask: &[u8],
     _metadata: &ScanMetadata, _reference: QsmReference, _tile: Option<(usize, usize)>,
+    _isotropic: crate::utils::IsotropicResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     Err(PipelineError::InvalidConfig("iQSM+ requires building qsm-core with the 'onnx' feature".into()))
 }
@@ -852,6 +923,9 @@ pub fn run_iqsm_plus(
 /// deep-learning replacement for the unwrap + BFR stages, not an inversion. Multi-echo
 /// inputs are combined with `echo_weighting`, as in [`run_iqsm`].
 /// Requires the `onnx` feature + `iqfm` weights.
+///
+/// `isotropic` runs each echo on an isotropic grid when the voxels are anisotropic, as for
+/// [`run_iqsm`] (default on; a deviation from the original: see [`crate::inversion::iqfm`](mod@crate::inversion::iqfm)).
 #[cfg(feature = "onnx")]
 pub fn run_iqfm(
     phases: &[&[f64]],
@@ -860,21 +934,33 @@ pub fn run_iqfm(
     metadata: &ScanMetadata,
     tile: Option<(usize, usize)>,
     echo_weighting: crate::inversion::IqsmEchoWeighting,
+    isotropic: crate::utils::IsotropicResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     metadata.require_contiguous_slices()?;
     let grid = metadata.grid();
     let bytes = crate::models::primary_weight("iqfm").map_err(PipelineError::InvalidConfig)?;
     let tile = tile.map(|(core, halo)| crate::inversion::TileConfig { core, halo });
-    crate::inversion::iqfm_multi_echo(
-        phases, magnitudes, mask, &grid, &metadata.echo_times,
-        metadata.field_strength, IQSM_PHASE_SIGN, IQSM_ERODED_RAD, &bytes, tile.as_ref(), echo_weighting,
-    ).map_err(|e| PipelineError::AlgorithmError(e.to_string()))
+    let run = |p: &[&[f64]], mg: &[&[f64]], m: &[u8], g: &crate::Grid, tes: &[f64]| {
+        crate::inversion::iqfm_multi_echo(
+            p, mg, m, g, tes, metadata.field_strength, IQSM_PHASE_SIGN, IQSM_ERODED_RAD, &bytes,
+            tile.as_ref(), echo_weighting,
+        )
+    };
+    match crate::utils::IsotropicPlan::new(&grid, isotropic) {
+        None => run(phases, magnitudes, mask, &grid, &metadata.echo_times)
+            .map_err(|e| PipelineError::AlgorithmError(e.to_string())),
+        Some(plan) => phase_network_isotropic(
+            &plan, phases, magnitudes, mask, &metadata.echo_times, echo_weighting,
+            |p, m, g, te| run(&[p], &[], m, g, &[te]),
+        ),
+    }
 }
 
 #[cfg(not(feature = "onnx"))]
 pub fn run_iqfm(
     _phases: &[&[f64]], _magnitudes: &[&[f64]], _mask: &[u8], _metadata: &ScanMetadata,
     _tile: Option<(usize, usize)>, _echo_weighting: crate::inversion::IqsmEchoWeighting,
+    _isotropic: crate::utils::IsotropicResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     Err(PipelineError::InvalidConfig("iQFM requires building qsm-core with the 'onnx' feature".into()))
 }
@@ -993,7 +1079,7 @@ mod tests {
         let (nx, ny, nz) = (8, 8, 8);
         let n = nx * ny * nz;
         let err = run_nextqsm(
-            &vec![0.01; n], &vec![1u8; n], &gapped_meta(nx, ny, nz), None, &mut |_, _| {},
+            &vec![0.01; n], &vec![1u8; n], &gapped_meta(nx, ny, nz), None, Default::default(), &mut |_, _| {},
         )
         .expect_err("a gapped volume must be refused");
         let PipelineError::InvalidInput(msg) = &err else { panic!("{err:?}") };
