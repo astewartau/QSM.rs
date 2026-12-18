@@ -39,6 +39,11 @@
 //! - **Phase masking:** the MATLAB `Save_Input.m:25` multiplies the phase by the *eroded* mask; the
 //!   Python `inference.py` does not, and neither does this crate. The 3×3×3 LoT stencil output is
 //!   multiplied by the eroded mask, so only the outermost shell of the eroded mask can differ.
+//! - **B0 direction:** none: the graph takes the field strength and TE only, and the network was
+//!   trained with B0 along the third axis. The pipeline runners ([`run_iqsm`](crate::pipeline::run_iqsm),
+//!   [`run_iqfm`](crate::pipeline::run_iqfm)) run each echo on a grid rotated so that B0 lies along its
+//!   third axis when the scan's grid is tilted to B0 ([`run_on_network_grid`](crate::utils::run_on_network_grid); on by default, a deviation from
+//!   both of the authors' codes; measured in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)). `Off` keeps the original's grid.
 //!
 //! # Agreement with the original
 //!

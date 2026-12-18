@@ -22,6 +22,9 @@
 //! iQFM output (README). The anisotropic-voxel resampling is iQSM's too
 //! ([`run_iqfm`](crate::pipeline::run_iqfm), on by default).
 //!
+//! The B0-aligned resampling is iQSM's too ([`run_iqfm`](crate::pipeline::run_iqfm), on by default;
+//! measured in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)): iQFM takes no B0 direction.
+//!
 //! # Agreement with the original
 //!
 //! `tests/models_onnx/field.rs` runs it on a 36×32×28 box of in-vivo data (1 mm, 2.89 T, across the

@@ -32,6 +32,10 @@
 //! - **Output:** `Code/inference.py` crops but does not multiply by the mask; this crate does.
 //! - **Orientation:** inputs must match the orientation/polarity of the shipped `val_input.mat`
 //!   (`README.md:86`): axial, B0 along the third axis.
+//! - **B0 direction:** none; the network expects B0 along the third axis (above). The pipeline
+//!   ([`InversionConfig::b0_aligned`](crate::pipeline::InversionConfig::b0_aligned)) runs QSMnet and QSMnet+ on a grid rotated so that B0 lies along its third axis when
+//!   the scan's grid is tilted to B0 ([`run_on_network_grid`](crate::utils::run_on_network_grid); on by default; measured in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)): the part of
+//!   the authors' axial requirement the inversion stage can meet. `Off` keeps the scan's grid.
 //!
 //! # Activation and parity
 //!

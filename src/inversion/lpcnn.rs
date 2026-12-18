@@ -24,6 +24,11 @@
 //!   42.57747892 MHz/T), i.e. the network sees ppm; `--tesla` takes only 3 or 7.
 //! - **Resampling:** none in the authors' code; the dipole kernel is built for the input's voxel
 //!   size.
+//! - **B0 direction:** the data-consistency kernel takes it; the CNN proximal operator, trained on
+//!   patches with B0 along the third axis, does not. The pipeline ([`InversionConfig::b0_aligned`](crate::pipeline::InversionConfig::b0_aligned)) runs LPCNN on a grid
+//!   rotated so that B0 lies along its third axis when the scan's grid is tilted to B0, with the
+//!   kernel built for B0 along that axis ([`run_on_network_grid`](crate::utils::run_on_network_grid); on by default, a deviation from the original;
+//!   measured in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)). `Off` keeps the scan's grid.
 //!
 //! # Agreement with the original
 //!
