@@ -142,7 +142,8 @@ QSM.rs is where algorithm correctness is tested; QSMxT and qsmbly test only thei
 - Open as a draft. A PR is ready only when CI is green. Once it is marked ready, put further
   changes in a new PR unless the reviewer agrees.
 - Stacked PRs: retarget children to `main` before the parent is merged.
-- The maintainer merges, by squash.
+- Merge by squash, once CI is green and the maintainer has approved the PR, in a review or by
+  telling the agent that opened it; that agent may then mark it ready and merge it.
 
 ## Releases
 

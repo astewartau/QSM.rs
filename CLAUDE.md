@@ -14,4 +14,5 @@ often broken:
 - No backwards-compatibility shims; get the API right.
 - Push early: locally run only a build, clippy and the new or changed tests (about 2 minutes at
   most); CI runs the full suite, the ignored integration tests and repeats.
-- Do not reformat code you did not change. Never push to `main`; the maintainer merges.
+- Do not reformat code you did not change. Never push to `main`. Merge (squash) only a PR the
+  maintainer has approved, once CI is green.
