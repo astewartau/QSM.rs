@@ -47,7 +47,8 @@ from pathlib import Path
 # a runner can be several times slower or faster than this on the day. A unit missing here
 # (a new test) is packed as DEFAULT_SECONDS. chisep_xsepnet and test_dl_qsmnetme: from their first
 # run with their current tests on the hosted runners (2026-11-03: runs 41582227855; chisep_xsepnet
-# with its low-memory test on the toolbox route, 41646170021).
+# with its low-memory test on the toolbox route, 41646170021). test_dl_b0_aligned_*: from their
+# first run with four tilts (2026-12-19: run 50405809947), scaled to five.
 SECONDS = {
     "chisep_orientation": 377, "chisep_qsmci": 1027, "chisep_r2primenet": 100,
     "chisep_relaxometry_qsmci": 253, "chisep_xsepnet": 823,
@@ -59,12 +60,12 @@ SECONDS = {
     "test_dl_autoqsm": 295, "test_dl_bfrnet": 281, "test_dl_hdbet": 58, "test_dl_iqfm": 21,
     "test_dl_iqsm": 79, "test_dl_isotropic_phase_networks": 420,
     "test_dl_isotropic_total_field_networks": 1030, "test_dl_isotropic_local_field_networks": 880,
-    "test_dl_b0_aligned_iqfm": 147, "test_dl_b0_aligned_iqsm": 553,
-    "test_dl_b0_aligned_bfrnet": 1967, "test_dl_b0_aligned_nextqsm": 1631,
-    "test_dl_b0_aligned_qsmnet": 854, "test_dl_b0_aligned_qsmnet_plus": 966,
-    "test_dl_b0_aligned_xqsm": 875, "test_dl_b0_aligned_qsmgan": 322,
-    "test_dl_b0_aligned_ir2qsm": 784, "test_dl_b0_aligned_lpcnn": 1190,
-    "test_dl_b0_aligned_modl_qsm": 1134,
+    "test_dl_b0_aligned_iqfm": 804, "test_dl_b0_aligned_iqsm": 571,
+    "test_dl_b0_aligned_bfrnet": 2455, "test_dl_b0_aligned_nextqsm": 2006,
+    "test_dl_b0_aligned_qsmnet": 994, "test_dl_b0_aligned_qsmnet_plus": 1113,
+    "test_dl_b0_aligned_xqsm": 1241, "test_dl_b0_aligned_qsmgan": 423,
+    "test_dl_b0_aligned_ir2qsm": 772, "test_dl_b0_aligned_lpcnn": 1665,
+    "test_dl_b0_aligned_modl_qsm": 1715,
     "test_dl_iqsm_plus": 108, "test_dl_ir2qsm": 112, "test_dl_lpcnn": 170,
     "test_dl_mindgrab": 104, "test_dl_modl_qsm": 162, "test_dl_nextqsm": 233,
     "test_dl_qsmgan": 46, "test_dl_qsmnet": 122, "test_dl_qsmnet_plus": 138,
@@ -151,8 +152,8 @@ def spec(unit, cwd):
         binary, args = "dl_models", [unit, "--ignored", "--exact", "--nocapture"]
         env = {"QSM_MODEL_CACHE": model_cache(cwd)}
         fallback, timeout, gate, attempts = f"RESULT:{unit},-,-,-,-,-", 40, False, 3
-        # The B0-aligned phantom tests run their network seven times (three tilts without and
-        # four with the resampling).
+        # The B0-aligned phantom tests run their network nine times (four tilts without and
+        # five with the resampling).
         if unit.startswith("test_dl_b0_aligned_"):
             timeout = 70
     elif fam == "models_onnx":

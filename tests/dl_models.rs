@@ -649,7 +649,7 @@ fn test_dl_isotropic_local_field_networks() {
 }
 
 /// The tilts of the B0-aligned phantom tests (degrees); 0 is the control.
-const B0_TILTS_DEG: [f64; 4] = [0.0, 5.0, 10.0, 30.0];
+const B0_TILTS_DEG: [f64; 5] = [0.0, 5.0, 10.0, 20.0, 30.0];
 
 /// The phantom resampled onto a grid rotated by `deg` about its first axis, around the volume's
 /// centre: the geometry the B0-aligned resampling ([`qsm_core::utils::B0AlignedResampling`]) is

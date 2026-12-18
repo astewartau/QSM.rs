@@ -38,18 +38,18 @@
 //! - **Grid:** the scan's physical axes rotated by the smallest rotation that takes B0 to the
 //!   third axis (Rodrigues' formula, no trigonometry), at the scan's voxel sizes, or at the finest
 //!   voxel size on all three axes when the isotropic step applies too. It covers the mask's voxel
-//!   centres with one voxel to spare on each side, so it is about the size of the brain, not of the
+//!   centres with two voxels (the kernel's reach) to spare on each side, so it is about the size of the brain, not of the
 //!   scan's field of view.
-//! - **Interpolation:** trilinear, with samples outside the source counted as 0. Wrapped phase is
-//!   masked and interpolated in the complex domain, as in [`IsotropicPlan::phase_to_iso`]. A field
+//! - **Interpolation:** cubic convolution (Keys' kernel, `a = −0.5`, 4 samples per axis), with
+//!   samples outside the source counted as 0. Wrapped phase is masked and interpolated in the
+//!   complex domain, as in [`IsotropicPlan::phase_to_iso`]. A field
 //!   is interpolated as `S(f·m) / S(m)` inside the new mask (normalised interpolation), as in
-//!   [`IsotropicPlan::field_to_iso`]. The mask is interpolated linearly and kept above 0.5.
+//!   [`IsotropicPlan::field_to_iso`]. The mask is interpolated the same way and kept above 0.5.
 //! - **Back:** the network's output is interpolated back the same normalised way, weighted by the
 //!   network grid's mask (the networks set their output to 0 outside it, and the two masks' edges
 //!   do not line up on a rotated grid), and set to 0 outside the scan's mask.
 //!
-//! Each resampling smooths a little (two trilinear interpolations), which is why there is a
-//! minimum tilt.
+//! The two interpolations smooth the result a little, which is why there is a minimum tilt.
 
 use crate::grid::Grid;
 use crate::utils::isotropic::{IsotropicPlan, IsotropicResampling};
@@ -280,7 +280,7 @@ impl B0AlignedPlan {
         if lo[0] > hi[0] {
             return None;
         }
-        const MARGIN: usize = 1;
+        const MARGIN: usize = 2;
         let mut dims = [0usize; 3];
         let mut y0 = [0.0; 3];
         for a in 0..3 {
@@ -311,7 +311,7 @@ impl B0AlignedPlan {
         &self.net
     }
 
-    /// The mask on the network grid: interpolated linearly, kept above 0.5.
+    /// The mask on the network grid: interpolated, kept above 0.5.
     pub fn mask_to_net(&self, mask: &[u8]) -> Vec<u8> {
         let m: Vec<f64> = mask.iter().map(|&v| if v != 0 { 1.0 } else { 0.0 }).collect();
         self.sample_scan(&m).iter().map(|&v| u8::from(v > 0.5)).collect()
@@ -361,44 +361,55 @@ impl B0AlignedPlan {
     }
 }
 
-/// Trilinear resampling of a column-major `src`-sized volume at `map(u)` for every voxel `u` of a
-/// `dst`-sized grid. Corners outside the source count as 0.
+/// Resampling of a column-major `src`-sized volume at `map(u)` for every voxel `u` of a
+/// `dst`-sized grid by cubic convolution ([`keys_cubic`]), separable along the source axes.
+/// Samples outside the source count as 0.
 fn resample(data: &[f64], src: (usize, usize, usize), dst: (usize, usize, usize), map: &Affine) -> Vec<f64> {
     let (nx, ny, nz) = src;
     assert_eq!(data.len(), nx * ny * nz, "data length does not match dims");
     let (dx, dy, dz) = dst;
     let mut out = vec![0.0; dx * dy * dz];
-    let axis = |c: f64, n: usize| -> Option<(isize, f64)> {
-        // Fully outside: no corner of the cell is in the source.
-        if c <= -1.0 || c >= n as f64 {
-            return None;
+    const R: isize = 2;
+    // The taps along one axis at coordinate `c`: up to 4 (index, weight), inside the source.
+    let taps = |c: f64, n: usize| -> ([(usize, f64); 4], usize) {
+        let mut t = [(0usize, 0.0f64); 4];
+        let mut len = 0;
+        if c <= -(R as f64) || c >= (n as isize - 1 + R) as f64 {
+            return (t, 0);
         }
         let c0 = c.floor();
-        Some((c0 as isize, c - c0))
+        let f = c - c0;
+        let c0 = c0 as isize;
+        for o in (1 - R)..=R {
+            let idx = c0 + o;
+            if idx < 0 || idx >= n as isize {
+                continue;
+            }
+            let w = keys_cubic(o as f64 - f);
+            t[len] = (idx as usize, w);
+            len += 1;
+        }
+        (t, len)
     };
     for k in 0..dz {
         for j in 0..dy {
             for i in 0..dx {
                 let s = map.apply([i as f64, j as f64, k as f64]);
-                let (Some((x0, fx)), Some((y0, fy)), Some((z0, fz))) = (axis(s[0], nx), axis(s[1], ny), axis(s[2], nz))
-                else {
+                let (tx, lx) = taps(s[0], nx);
+                let (ty, ly) = taps(s[1], ny);
+                let (tz, lz) = taps(s[2], nz);
+                if lx == 0 || ly == 0 || lz == 0 {
                     continue;
-                };
+                }
                 let mut acc = 0.0;
-                for (cz, wz) in [(z0, 1.0 - fz), (z0 + 1, fz)] {
-                    if cz < 0 || cz >= nz as isize {
-                        continue;
-                    }
-                    for (cy, wy) in [(y0, 1.0 - fy), (y0 + 1, fy)] {
-                        if cy < 0 || cy >= ny as isize {
-                            continue;
+                for &(cz, wz) in &tz[..lz] {
+                    for &(cy, wy) in &ty[..ly] {
+                        let row = nx * (cy + ny * cz);
+                        let mut a = 0.0;
+                        for &(cx, wx) in &tx[..lx] {
+                            a += wx * data[cx + row];
                         }
-                        for (cx, wx) in [(x0, 1.0 - fx), (x0 + 1, fx)] {
-                            if cx < 0 || cx >= nx as isize {
-                                continue;
-                            }
-                            acc += wx * wy * wz * data[cx as usize + nx * (cy as usize + ny * cz as usize)];
-                        }
+                        acc += wz * wy * a;
                     }
                 }
                 out[i + dx * (j + dy * k)] = acc;
@@ -406,6 +417,21 @@ fn resample(data: &[f64], src: (usize, usize, usize), dst: (usize, usize, usize)
         }
     }
     out
+}
+
+/// Keys' cubic convolution kernel with `a = −0.5` at distance `x` (voxels) (Keys 1981,
+/// doi:10.1109/TASSP.1981.1163711): exact for quadratics, and it keeps more fine detail than
+/// linear interpolation does.
+fn keys_cubic(x: f64) -> f64 {
+    const A: f64 = -0.5;
+    let x = x.abs();
+    if x < 1.0 {
+        ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
+    } else if x < 2.0 {
+        ((A * x - 5.0 * A) * x + 8.0 * A) * x - 4.0 * A
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -453,7 +479,7 @@ mod tests {
     }
 
     /// The grid keeps the scan's voxel sizes (or takes the isotropic step's) and covers the mask
-    /// with one voxel to spare.
+    /// with two voxels to spare.
     #[test]
     fn grid_covers_the_mask_at_the_requested_voxel_size() {
         let g = Grid::new(10, 10, 5, 1.0, 1.0, 2.0);
@@ -462,22 +488,23 @@ mod tests {
         assert_eq!(p.grid().voxel_size, (1.0, 1.0, 2.0));
         let p = B0AlignedPlan::new(&g, &m, tilted(30.0), Some(1.0), B0AlignedResampling::Rotate).unwrap();
         assert_eq!(p.grid().voxel_size, (1.0, 1.0, 1.0));
-        // Every mask voxel maps inside the network grid, at least one voxel from its edge.
+        // Every mask voxel maps inside the network grid, at least two voxels from its edge.
         for k in 0..5 {
             for j in 0..10 {
                 for i in 0..10 {
                     let u = p.to_net.apply([i as f64, j as f64, k as f64]);
                     let d = [p.net.nx(), p.net.ny(), p.net.nz()];
                     for a in 0..3 {
-                        assert!(u[a] >= 1.0 - 1e-9 && u[a] <= (d[a] - 2) as f64 + 1e-9, "{u:?} in {d:?}");
+                        assert!(u[a] >= 2.0 - 1e-9 && u[a] <= (d[a] - 3) as f64 + 1e-9, "{u:?} in {d:?}");
                     }
                 }
             }
         }
     }
 
-    /// A linear field survives the round trip inside the mask away from its edge (trilinear
-    /// interpolation is exact for it), and the output is 0 outside the mask.
+    /// A linear field survives the round trip inside the mask away from its edge (cubic
+    /// convolution is exact for it; the mask's edge, through the normalisation, moves it by under
+    /// 1e-6 there), and the output is 0 outside the mask.
     #[test]
     fn linear_field_round_trips_and_output_is_masked() {
         let (nx, ny, nz) = (16, 16, 16);
@@ -508,11 +535,11 @@ mod tests {
             for j in 0..ny {
                 for i in 0..nx {
                     let v = idx(i, j, k);
-                    let core = (4..12).contains(&i) && (4..12).contains(&j) && (4..12).contains(&k);
+                    let core = (5..11).contains(&i) && (5..11).contains(&j) && (5..11).contains(&k);
                     if mask[v] == 0 {
                         assert_eq!(out[v], 0.0);
                     } else if core {
-                        assert!((out[v] - field[v]).abs() < 1e-9, "({i},{j},{k}): {} vs {}", out[v], field[v]);
+                        assert!((out[v] - field[v]).abs() < 1e-5, "({i},{j},{k}): {} vs {}", out[v], field[v]);
                     } else {
                         // At the mask's edge: within the field's range, not pulled towards 0.
                         assert!(out[v] > -1.0 && (out[v] - field[v]).abs() < 0.5, "({i},{j},{k}): {} vs {}", out[v], field[v]);
