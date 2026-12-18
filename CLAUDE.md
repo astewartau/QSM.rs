@@ -15,4 +15,5 @@ often broken:
 - Push early: locally run only a build, clippy and the new or changed tests (about 2 minutes at
   most); CI runs the full suite, the ignored integration tests and repeats.
 - Do not reformat code you did not change. Never push to `main`. Merge (squash) only a PR the
-  maintainer has approved, once CI is green.
+  maintainer has approved, once CI is green and you have reviewed the CI results comment for
+  regressions the tests miss (CONTRIBUTING.md, "Pull requests").

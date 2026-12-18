@@ -144,6 +144,9 @@ QSM.rs is where algorithm correctness is tested; QSMxT and qsmbly test only thei
 - Stacked PRs: retarget children to `main` before the parent is merged.
 - Merge by squash, once CI is green and the maintainer has approved the PR, in a review or by
   telling the agent that opened it; that agent may then mark it ready and merge it.
+- Before merging, read the CI results comment, figures and "Change vs main" included. A worse
+  error metric, or a clear failure the tests do not catch, blocks the merge until it is fixed or
+  explained in the PR. An agent merging a PR does this review itself and reports what it found.
 
 ## Releases
 
