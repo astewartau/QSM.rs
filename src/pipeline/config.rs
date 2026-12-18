@@ -733,6 +733,28 @@ pub struct BgRemovalConfig {
     /// Off by default; the `uk-biobank` toolbox pipeline turns it on
     /// ([`reference_pipelines`](super::reference_pipelines)).
     pub ukb_mask_trim: bool,
+    /// After background removal, subtract the least-squares polynomial of this degree over the
+    /// stage's output mask from the local field ([`remove_polynomial`](crate::utils::remove_polynomial)),
+    /// last, after [`polish_mask`](Self::polish_mask) and [`ukb_mask_trim`](Self::ukb_mask_trim).
+    /// 0 (default) leaves the local field as the method made it; 1 to 3 otherwise.
+    ///
+    /// Not part of any method: an extension for single-echo field maps. A multi-echo fit removes
+    /// each echo's initial phase φ0; a single-echo field map (phase / TE) keeps φ0/TE, which is
+    /// smooth but not harmonic. PDF, iSMV and LBV remove only a harmonic background (and keep the
+    /// brain's edge), so φ0's non-harmonic part stays in the local field and the inversion turns
+    /// it into a smooth bright or dark centre in χ. SHARP-type methods (V-SHARP, SHARP, RESHARP)
+    /// already suppress it with their SMV high-pass. TFI, which has no background removal stage,
+    /// solves the offset itself ([`TfiParams::offset_order`](crate::inversion::TfiParams::offset_order)).
+    ///
+    /// Measured on the QSM-CI simulated head (164×205×205, 7 T, TE 4/12/20/28 ms; its phase carries
+    /// a φ0), ROMEO field map of one echo or of all four, the simulation's mask, RTS, otherwise
+    /// defaults. χ XSIM, then NRMSE (both demeaned in the mask), against the true χ, without and
+    /// with order 3:
+    ///
+    /// MEASUREMENTS
+    ///
+    /// The `bgremove.single-echo-offset` rule proposes order 3 with one echo and PDF, iSMV or LBV.
+    pub offset_order: usize,
 }
 
 impl Default for BgRemovalConfig {
@@ -752,6 +774,7 @@ impl Default for BgRemovalConfig {
             erode_voxels: 0,
             polish_mask: false,
             ukb_mask_trim: false,
+            offset_order: 0,
         }
     }
 }

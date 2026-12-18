@@ -593,6 +593,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("bg_removal.algorithm", "Background field removal (BgRemovalAlgorithm::id)"),
     ("bg_removal.vsharp.deconvolve", "V-SHARP's TSVD deconvolution (bool); only with V-SHARP"),
     ("bg_removal.polish_mask", "STI Suite QSM_GUI's PolishMask after background removal: largest 26-connected component, holes filled (BgRemovalConfig::polish_mask, bool)"),
+    ("bg_removal.offset_order", "Degree of the polynomial removed from the local field after background removal, 0 for none (BgRemovalConfig::offset_order)"),
     ("bg_removal.ukb_mask_trim", "UK Biobank's phase-reliability mask trimming before and after background removal (BgRemovalConfig::ukb_mask_trim, bool)"),
     ("bg_removal.vsharp.max_radius", "V-SHARP's largest kernel radius, mm; only with V-SHARP"),
     ("bg_removal.vsharp.min_radius", "V-SHARP's smallest kernel radius, mm; only with V-SHARP"),
@@ -864,6 +865,7 @@ pub fn current(input: &RuleInput, facts: &ScanFacts, setting: &str) -> Option<Ve
         ),
         "bg_removal.vsharp.deconvolve" => gated(vsharp, Current::Bool(c.bg_removal.vsharp.deconvolve)),
         "bg_removal.polish_mask" => gated(inv_input.needs_bg_removal(), Current::Bool(c.bg_removal.polish_mask)),
+        "bg_removal.offset_order" => gated(inv_input.needs_bg_removal(), Current::Number(c.bg_removal.offset_order as f64)),
         "bg_removal.ukb_mask_trim" => gated(inv_input.needs_bg_removal(), Current::Bool(c.bg_removal.ukb_mask_trim)),
         "bg_removal.vsharp.max_radius" => gated(vsharp, Current::Number(c.bg_removal.vsharp.max_radius)),
         "bg_removal.vsharp.min_radius" => gated(vsharp, Current::Number(c.bg_removal.vsharp.min_radius)),
@@ -1257,6 +1259,10 @@ const LAPLACIAN: &[Value] = &[Choice("laplacian")];
 /// travelling-head scans with the fixed kernel (#436) it was as reproducible as ROMEO (median
 /// |slope − 1| 2.8 % against 3.3 %); revisit with the full re-run.
 const RIM_SENSITIVE_BFR: &[Value] = &[Choice("pdf"), Choice("lbv")];
+/// Background removal that removes only a harmonic background and keeps the brain's edge, so a
+/// single echo's non-harmonic phase offset stays in its local field (`bgremove.single-echo-offset`;
+/// BgRemovalConfig::offset_order). SHARP-type methods suppress it with their SMV high-pass.
+const OFFSET_KEEPING_BFR: &[Value] = &[Choice("pdf"), Choice("ismv"), Choice("lbv")];
 const ROMEO: &[Value] = &[Choice("romeo")];
 const ROMEO_OR_LAPLACIAN: &[Value] = &[Choice("romeo"), Choice("laplacian")];
 /// ROMEO unwraps the field map: the trigger of the ROMEO-settings rules.
@@ -1735,6 +1741,23 @@ pub static RULES: &[Rule] = &[
         "Laplacian unwrapping without phase-offset removal leaves part of each echo's offset in the field, which PDF and LBV keep. On the simulated head this more than halved the susceptibility map's similarity to the truth",
         "QSM.rs#439 (QSM-CI simulated head and harmonization travelling heads, v11); QSM.rs \
          pipeline::field_mapping docs (Phase offsets and Laplacian unwrapping)"),
+    // A single-echo field keeps the echo's initial phase, which PDF, iSMV and LBV leave in the
+    // local field.
+    Rule {
+        id: "bgremove.single-echo-offset",
+        when: &[bg(OFFSET_KEEPING_BFR), fact_at_most(Fact::EchoCount, 1.0)],
+        setting: "bg_removal.offset_order",
+        expect: Test::Range { min: Some(3.0), max: None },
+        default: Number(3.0),
+        unit: Unit::None,
+        strength: Strength::Recommended,
+        basis: Basis::Measured,
+        reason: "A single echo's field keeps the echo's initial phase, which PDF, iSMV and LBV leave \
+                 in the local field and the inversion turns into a smooth bright or dark centre in χ. \
+                 Removing a cubic from the local field took it out on the simulated head, where one \
+                 echo's XSIM with PDF went from REASON_FROM to REASON_TO",
+        source: "QSM.rs BgRemovalConfig::offset_order docs",
+    },
     // The complex fit runs no offset removal; with bipolar correction on it is MEDI's bipolar fit.
     discourage("field-mapping.bipolar-needs-offset-removal",
         &[method("field_mapping.bipolar_correction", &[Bool(true)]),
@@ -2689,6 +2712,7 @@ mod tests {
                 c.cfg.field_mapping.bipolar_correction = true;
                 c.facts.echo_count = Some(2);
             })),
+            ("bgremove.single-echo-offset", Case::new(|c| { background(B::Ismv)(c); c.facts.echo_count = Some(1) })),
             ("laplacian.non-eroding-bfr", Case::new(|c| {
                 background(B::Lbv)(c);
                 c.cfg.field_mapping.unwrapping_algorithm = UnwrappingAlgorithm::Laplacian;
