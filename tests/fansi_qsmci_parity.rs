@@ -111,6 +111,8 @@ fn whqsm_and_hdqsm_match_their_containers() {
 
     // HD-QSM works in ppm (no γ), weighted by the paper's Eq. 2 magnitude.
     let mag = hdqsm_magnitude(&x.mag, &TE);
-    let chi = hdqsm(&x.field, &x.mask, Some(&mag), &g, B0_DIR, &HdQsmParams::default(), |_, _| {});
+    // The fixture's container runs alpha_l2 3e-5 (QSM-CI recon.m), the default before 6e-6.
+    let p = HdQsmParams { alpha_l2: 3e-5, ..Default::default() };
+    let chi = hdqsm(&x.field, &x.mask, Some(&mag), &g, B0_DIR, &p, |_, _| {});
     check("hdqsm", &in_mask(&chi, &x.mask, 1.0), &fx[5], TOL);
 }
