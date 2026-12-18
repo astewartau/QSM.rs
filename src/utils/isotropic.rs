@@ -51,9 +51,25 @@ use crate::grid::Grid;
 ///
 /// The default resamples, for every network that takes it: on anisotropic data the networks
 /// otherwise leave a slow residual (iQFM, BFRnet) or a broad shading (iQSM, iQSM+, NeXtQSM) and
-/// streak through-plane (QSMnet, QSMGAN, IR2QSM, MoDL-QSM). Measured on the QSM-CI simulated head
-/// averaged to 1×1×2 mm (`tests/dl_models.rs`, `test_dl_isotropic_resampling`, numbers in each
-/// runner's docs and the PR), and on in-vivo 1×1×2 mm and 0.75×0.75×1 mm scans, where every
+/// streak through-plane (QSMnet, QSMGAN, IR2QSM, MoDL-QSM).
+///
+/// Measured on the QSM-CI simulated head with every two slices averaged (1×1×2 mm), against its
+/// truth averaged the same way (`tests/dl_models.rs`, `test_dl_isotropic_*`, CI run of 48471ed):
+/// NRMSE (normalised by the truth's range) and correlation, `Off` → `FinestVoxel`.
+///
+/// | network | NRMSE | correlation |
+/// |---|---|---|
+/// | iQFM (local field) | 1.6 % → 0.6 % | 0.32 → 0.70 |
+/// | BFRnet (local field) | 1.0 % → 0.5 % | 0.46 → 0.78 |
+/// | NeXtQSM | 1.5 % → 0.7 % | 0.31 → 0.70 |
+/// | iQSM | 1.1 % → 0.7 % | 0.29 → 0.67 |
+/// | iQSM+ | 1.0 % → 0.7 % | 0.34 → 0.60 |
+/// | IR2QSM | 0.7 % → 0.4 % | 0.64 → 0.90 |
+/// | QSMnet | 0.6 % → 0.5 % | 0.73 → 0.85 |
+/// | MoDL-QSM | 0.6 % → 0.5 % | 0.81 → 0.83 |
+/// | QSMGAN | 0.7 % → 0.7 % (lower, under 0.05 %) | 0.72 → 0.72 |
+///
+/// The same pattern held on in-vivo 1×1×2 mm and 0.75×0.75×1 mm scans: with the step, every
 /// network came back to its level on the same subject's 1 mm scan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IsotropicResampling {
