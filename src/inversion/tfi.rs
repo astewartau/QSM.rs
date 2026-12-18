@@ -54,6 +54,37 @@
 //! On the reference's own inputs the port with both options is 3.6 % (sim) and 1.26 % (KKI) from
 //! it; with the DFT-grid kernel in double precision, 42 % and 1.25 %.
 //!
+//! # Phase-offset term (extension)
+//! Not in Liu et al. 2017 or `MEDI_L1.m`; off by default ([`TfiParams::offset_order`] 0).
+//! TFI assumes every part of the total field is the field of some susceptibility, inside the
+//! mask or outside it. A multi-echo field map meets that: the nonlinear fit removes each echo's
+//! initial phase φ0. A single-echo field map (phase / TE) keeps φ0/TE. φ0 is smooth but not
+//! harmonic, so no background susceptibility explains it, and TFI puts its non-harmonic part
+//! into χ as a smooth bright or dark centre.
+//!
+//! With `offset_order` N (1 to 3), the data term becomes `||m (D P y + B c − f)||²`. `B` holds
+//! the monomials of degree at most N in the voxel coordinates inside the mask: centred on the
+//! mask's centroid, scaled by its largest extent, each column of unit norm over the mask. `c`
+//! is unregularised and solved with `y` in the same Gauss-Newton and CG steps (`tfi_offset`).
+//! The columns need unit norm. With unit RMS instead, the offset dominates the CG residual and
+//! CG stops once `c` fits, leaving χ flattened. Only the linear data term in double precision
+//! is implemented ([`TfiParams::validate`]).
+//!
+//! Measured on the QSM-CI simulated head (164×205×205, 7 T, TE 4/12/20/28 ms; its phase carries
+//! a φ0). ROMEO field map of one echo or all four, the simulation's mask, otherwise TFI's
+//! defaults. XSIM, then NRMSE (both demeaned in the mask), against the true χ:
+//!
+//! | field | `offset_order` 0 | 2 | 3 | φ0 from a PDF pass removed first |
+//! |---|---|---|---|---|
+//! | echo 2 (12 ms) | 0.132, 196 % | 0.251, 101 % | 0.247, 101 % | 0.214, 107 % |
+//! | echo 1 (4 ms) | 0.039, 559 % | 0.116, 225 % | 0.108, 222 % | 0.065, 241 % |
+//! | 4 echoes (no φ0) | 0.364, 75.4 % | 0.361, 75.5 % | 0.358, 75.7 % | 0.349, 76.4 % |
+//!
+//! The PDF column is the alternative this replaces: a cubic fitted to PDF's local field (300
+//! iterations) and subtracted from the total field before TFI. Solving the offset inside TFI
+//! needs no second algorithm and did better on both single echoes. On a field with no φ0 it
+//! costs 0.003 XSIM at order 2. Order 2 is what the `tfi.single-echo-offset` rule proposes.
+//!
 //! # Reference pipeline
 //! From Liu et al. 2017 (Methods, in-vivo experiments); not stated above:
 //! - Brain mask (the `M` where `P = 1`): BET. Field map: nonlinear (complex) field estimation
@@ -92,7 +123,8 @@
 //! # Pipeline rules
 //!
 //! The facts above that a configuration can depart from are published as rules in
-//! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `tfi.mask-bet`, `tfi.te-spacing`.
+//! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `tfi.mask-bet`, `tfi.te-spacing`,
+//! `tfi.single-echo-offset` (with one echo, `offset_order` at least 2; from the measurements above).
 
 use num_complex::Complex64;
 use crate::fft::Fft3dWorkspace;
@@ -185,6 +217,23 @@ pub struct TfiParams {
     /// 1 % (KKI travelling head) from the same inputs. Double precision solves the same equations
     /// more accurately, so it is the default and single precision the parity option.
     pub precision: TfiPrecision,
+    /// Degree of a polynomial phase-offset term fitted with χ (see "Phase-offset term" in the
+    /// module docs). Default 0: no term, as in Liu et al. 2017 and `MEDI_L1.m`. Up to 3; needs
+    /// the linear data term and double precision ([`validate`](Self::validate) checks).
+    pub offset_order: usize,
+}
+
+impl TfiParams {
+    /// Checks the settings [`tfi`] cannot run with.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.offset_order > 3 {
+            return Err(format!("TFI offset_order must be 0 to 3, got {}", self.offset_order));
+        }
+        if self.offset_order > 0 && !(self.linear && self.precision == TfiPrecision::Double) {
+            return Err("TFI offset_order needs the linear data term in double precision".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for TfiParams {
@@ -205,6 +254,7 @@ impl Default for TfiParams {
             te: EchoTime::Spacing,
             kernel: TfiKernel::Dft,
             precision: TfiPrecision::Double,
+            offset_order: 0,
         }
     }
 }
@@ -222,6 +272,9 @@ impl Default for TfiParams {
 ///
 /// # Returns
 /// Susceptibility `P·y` in ppm, zero outside the mask
+///
+/// # Panics
+/// If `params` does not pass [`TfiParams::validate`].
 pub fn tfi(
     total_field: &[f64],
     mask: &[u8],
@@ -295,6 +348,10 @@ fn tfi_l1(
                 *v = 0.0;
             }
         });
+    }
+    if params.offset_order > 0 {
+        assert!(params.validate().is_ok(), "TFI: {}", params.validate().unwrap_err());
+        return tfi_offset(&rdf, &mask, &p, n_std, &dk, &wg, grid, ppm_to_rad, params, progress);
     }
     if params.precision == TfiPrecision::Single {
         return tfi_single(&rdf, &mask, &p, n_std, &dk, &wg, grid, ppm_to_rad, params, progress);
@@ -422,6 +479,182 @@ fn tfi_l1(
     // x = P(x)/(2*pi*delta_TE*CF)*1e6.*Mask
     par_update(&mut x, |i, v| *v = if mask[i] { p[i] * *v / ppm_to_rad } else { 0.0 });
     x
+}
+
+/// Monomials of degree at most `order` of the voxel coordinates, on the mask's voxels only
+/// (centred on the mask's centroid, scaled by its largest extent, each column then scaled to unit
+/// norm over the mask, so that the offset's share of the CG residual is that of one voxel and CG
+/// does not stop once `c` fits): the columns of `B` in [`TfiParams::offset_order`].
+fn offset_basis(mask_idx: &[usize], dims: (usize, usize, usize), vs: [f64; 3], order: usize) -> Vec<Vec<f64>> {
+    let (nx, ny, _) = dims;
+    let xyz = |i: usize| [(i % nx) as f64 * vs[0], ((i / nx) % ny) as f64 * vs[1], (i / (nx * ny)) as f64 * vs[2]];
+    let nm = mask_idx.len() as f64;
+    let mut c = [0.0; 3];
+    for &i in mask_idx {
+        let p = xyz(i);
+        (0..3).for_each(|a| c[a] += p[a] / nm);
+    }
+    let s = mask_idx.iter().map(|&i| {
+        let p = xyz(i);
+        (0..3).map(|a| (p[a] - c[a]).abs()).fold(0.0, f64::max)
+    }).fold(0.0, f64::max).max(1e-12);
+    let mut cols = Vec::new();
+    for deg in 0..=order {
+        for i in 0..=deg {
+            for j in 0..=deg - i {
+                let k = deg - i - j;
+                let mut col: Vec<f64> = mask_idx.iter().map(|&q| {
+                    let p = xyz(q);
+                    let u = [(p[0] - c[0]) / s, (p[1] - c[1]) / s, (p[2] - c[2]) / s];
+                    u[0].powi(i as i32) * u[1].powi(j as i32) * u[2].powi(k as i32)
+                }).collect();
+                let norm = col.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+                col.iter_mut().for_each(|v| *v /= norm);
+                cols.push(col);
+            }
+        }
+    }
+    cols
+}
+
+/// [`tfi_l1`]'s double-precision linear solve with the polynomial offset term of
+/// [`TfiParams::offset_order`]: the unknowns are `[y; c]`, the model `D P y + B c`, and `c` has no
+/// regularisation. Gauss-Newton, CG and MERIT are otherwise `tfi_l1`'s.
+#[allow(clippy::too_many_arguments)]
+fn tfi_offset(
+    rdf: &[f64],
+    mask: &[bool],
+    p: &[f64],
+    mut n_std: Vec<f64>,
+    dk: &[f64],
+    wg: &[Vec<f64>; 3],
+    grid: &Grid,
+    ppm_to_rad: f64,
+    params: &TfiParams,
+    mut progress: impl FnMut(usize, usize),
+) -> Vec<f64> {
+    let n = grid.n_total();
+    let vs = [grid.vsx(), grid.vsy(), grid.vsz()];
+    let dims = grid.dims;
+    let mut fft = Fft3dWorkspace::new(grid.nx(), grid.ny(), grid.nz());
+    let mut buf = vec![Complex64::new(0.0, 0.0); n];
+    let d: Vec<Complex64> = dk.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let mask_idx: Vec<usize> = (0..n).filter(|&i| mask[i]).collect();
+    let basis = offset_basis(&mask_idx, dims, vs, params.offset_order);
+    let nb = basis.len();
+    // B c, on the full grid (zero outside the mask)
+    let apply_b = |c: &[f64], out: &mut [f64]| {
+        out.fill(0.0);
+        for (k, col) in basis.iter().enumerate() {
+            for (q, &i) in mask_idx.iter().enumerate() {
+                out[i] += c[k] * col[q];
+            }
+        }
+    };
+    // B' v, from the mask's voxels
+    let apply_bt = |v: &[f64], out: &mut [f64]| {
+        for (k, col) in basis.iter().enumerate() {
+            out[k] = mask_idx.iter().enumerate().map(|(q, &i)| col[q] * v[i]).sum();
+        }
+    };
+
+    let mut m = vec![0.0f64; n];
+    dataterm_mask(params.data_weighting, &n_std, mask, &mut m);
+    let mut b0 = vec![0.0f64; n];
+    par_fill(&mut b0, |i| m[i] * rdf[i]);
+    let e: Vec<f64> = p.iter().map(|&v| 1e-6 * v * v).collect();
+    let lambda2 = 2.0 * params.lambda;
+
+    let mut x = vec![0.0f64; n];
+    let mut c = vec![0.0f64; nb];
+    let mut px = vec![0.0f64; n];
+    let mut pq = vec![0.0f64; n];
+    let mut wvw = [vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]];
+    let mut g = [vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]];
+    let mut w2 = vec![0.0f64; n];
+    let mut t = vec![0.0f64; n];
+    let mut off = vec![0.0f64; n];
+    let mut s = vec![0.0f64; n];
+    let mut rv = vec![0.0f64; n];
+    let mut bx = vec![0.0f64; n];
+    let mut b = vec![0.0f64; n + nb];
+    let mut bc = vec![0.0f64; nb];
+    let mut cg = CgBuffers::new(n + nb);
+    let total = params.max_iter * params.cg_max_iter;
+    let mut res_norm_ratio = f64::INFINITY;
+    let mut iter = 0;
+    while res_norm_ratio > params.tol && iter < params.max_iter {
+        iter += 1;
+        // model D P x + B c
+        par_fill(&mut px, |i| p[i] * x[i]);
+        dconv(&px, &d, &mut fft, &mut buf, &mut t);
+        apply_b(&c, &mut off);
+        fgrad(&px, dims, vs, &mut g);
+        for k in 0..3 {
+            let (wgc, gc) = (&wg[k], &g[k]);
+            par_fill(&mut wvw[k], |i| {
+                let u = wgc[i] * gc[i];
+                wgc[i] * wgc[i] / (u * u + e[i]).sqrt()
+            });
+        }
+        par_fill(&mut w2, |i| m[i] * m[i]);
+        // rv = m.*(m.*(D P x + B c) - b0); b = -[PH(reg(P x)) + 2λ PH(Dconv(rv)); 2λ B' rv]
+        par_fill(&mut rv, |i| m[i] * (m[i] * (t[i] + off[i]) - b0[i]));
+        dconv(&rv, &d, &mut fft, &mut buf, &mut t);
+        reg(&px, &wvw, dims, vs, &mut bx);
+        apply_bt(&rv, &mut bc);
+        for i in 0..n {
+            b[i] = -(p[i] * bx[i] + lambda2 * p[i] * t[i]);
+        }
+        for k in 0..nb {
+            b[n + k] = -lambda2 * bc[k];
+        }
+
+        // A [dy; dc] = [PH(reg(P dy)) + 2λ PH(Dconv(w2.*(Dconv(P dy) + B dc))); 2λ B'(w2.*(...))]
+        let base = (iter - 1) * params.cg_max_iter;
+        cgsolve(
+            |q: &[f64], out: &mut [f64]| {
+                let (qy, qc) = q.split_at(n);
+                par_fill(&mut pq, |i| p[i] * qy[i]);
+                reg(&pq, &wvw, dims, vs, &mut out[..n]);
+                dconv(&pq, &d, &mut fft, &mut buf, &mut s);
+                apply_b(qc, &mut off);
+                par_update(&mut s, |i, v| *v = w2[i] * (*v + off[i]));
+                apply_bt(&s, &mut out[n..]);
+                out[n..].iter_mut().for_each(|v| *v *= lambda2);
+                dconv(&s, &d, &mut fft, &mut buf, &mut t);
+                par_update(&mut out[..n], |i, v| *v = p[i] * *v + lambda2 * p[i] * t[i]);
+            },
+            &b, params.cg_tol, params.cg_max_iter, &mut cg,
+            |k| progress(base + k, total),
+        );
+        let (dy, dc) = cg.x.split_at(n);
+        let ndx = dy.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let nrm_x = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        res_norm_ratio = ndx / nrm_x;
+        par_update(&mut x, |i, v| *v += dy[i]);
+        c.iter_mut().zip(dc).for_each(|(v, d)| *v += d);
+
+        if params.merit {
+            par_fill(&mut px, |i| p[i] * x[i]);
+            dconv(&px, &d, &mut fft, &mut buf, &mut t);
+            apply_b(&c, &mut off);
+            let wres: Vec<f64> = mask_idx.iter().map(|&i| m[i] * (t[i] + off[i]) - b0[i]).collect();
+            let mean = wres.iter().sum::<f64>() / wres.len() as f64;
+            let a: Vec<f64> = wres.iter().map(|&v| (v - mean).abs()).collect();
+            let am = a.iter().sum::<f64>() / a.len() as f64;
+            let sd = (a.iter().map(|v| (v - am).powi(2)).sum::<f64>() / (a.len() as f64 - 1.0)).sqrt();
+            let factor = sd * 6.0;
+            for (q, &i) in mask_idx.iter().enumerate() {
+                let r = (a[q] / factor).max(1.0);
+                n_std[i] *= r * r;
+            }
+            dataterm_mask(params.data_weighting, &n_std, mask, &mut m);
+            par_fill(&mut b0, |i| m[i] * rdf[i]);
+        }
+    }
+    progress(total, total);
+    (0..n).map(|i| if mask[i] { p[i] * x[i] / ppm_to_rad } else { 0.0 }).collect()
 }
 
 /// [`tfi_l1`] in MATLAB's single precision ([`TfiPrecision::Single`]): `MEDI_L1.m` line for line
@@ -764,6 +997,37 @@ mod tests {
         let p7 = TfiParams { b0: 7.0, ..small() };
         let b = tfi_l1(&field, &mask, &mag, &vec![1.0; mag.len()], &grid, (0.0, 0.0, 1.0), &p7, |_, _| {});
         assert_ne!(a, b);
+    }
+
+    /// A smooth non-dipolar field (a quadratic with a Laplacian, as a single echo's initial
+    /// phase is) becomes χ without the offset term and goes into the term with it.
+    #[test]
+    fn offset_term_takes_a_quadratic_field_out_of_chi() {
+        let n = 16;
+        let nt = n * n * n;
+        let grid = Grid::new(n, n, n, 1.0, 1.0, 1.0);
+        let mask = cube_mask(n, 3, 13);
+        let field: Vec<f64> = (0..nt)
+            .map(|i| {
+                let (x, y, z) = ((i % n) as f64 - 7.5, ((i / n) % n) as f64 - 7.5, (i / (n * n)) as f64 - 7.5);
+                1e-3 * (x * x + y * y + z * z)
+            })
+            .collect();
+        let mag = vec![1.0; nt];
+        let rms = |chi: &[f64]| (chi.iter().map(|v| v * v).sum::<f64>() / mask.iter().filter(|&&m| m != 0).count() as f64).sqrt();
+        let p = TfiParams { cg_max_iter: 50, max_iter: 5, ..TfiParams::default() };
+        let plain = rms(&tfi_l1(&field, &mask, &mag, &vec![1.0; nt], &grid, (0.0, 0.0, 1.0), &p, |_, _| {}));
+        let with = rms(&tfi_l1(&field, &mask, &mag, &vec![1.0; nt], &grid, (0.0, 0.0, 1.0), &TfiParams { offset_order: 2, ..p }, |_, _| {}));
+        assert!(with < 0.1 * plain, "χ RMS {with} with the offset term, {plain} without");
+    }
+
+    #[test]
+    fn offset_order_needs_the_linear_double_solve_and_at_most_three() {
+        assert!(TfiParams { offset_order: 3, ..TfiParams::default() }.validate().is_ok());
+        assert!(TfiParams { offset_order: 4, ..TfiParams::default() }.validate().is_err());
+        assert!(TfiParams { offset_order: 2, linear: false, ..TfiParams::default() }.validate().is_err());
+        assert!(TfiParams { offset_order: 2, precision: TfiPrecision::Single, ..TfiParams::default() }.validate().is_err());
+        assert!(TfiParams { linear: false, precision: TfiPrecision::Single, ..TfiParams::default() }.validate().is_ok());
     }
 
     /// Echo magnitudes give the RSS edge mask and the Fit_ppm_complex noise map.

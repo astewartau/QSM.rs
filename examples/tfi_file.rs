@@ -3,10 +3,10 @@
 //! ppm, as the pipeline does.
 //!
 //! usage: tfi_file <total_field_ppm> <mask> <magnitude> <chi_out> <delta_TE_ms> <B0_T> <Hx> <Hy> <Hz>
-//!                 [merit|nomerit] [linear|exp]
+//!                 [merit|nomerit] [linear|exp] [offset_order]
 //!
 //! `<magnitude>` is `<echo1>,<echo2>,...`, the echo magnitudes (RSS edge mask and the
-//! Fit_ppm_complex noise map).
+//! Fit_ppm_complex noise map). `offset_order` is [`TfiParams::offset_order`] (default 0).
 use qsm_core::inversion::{tfi, EchoMagnitudes, TfiParams};
 use qsm_core::EchoTime;
 use qsm_core::io::{read_nifti_file, save_nifti_to_file};
@@ -16,7 +16,7 @@ use std::path::Path;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 10 {
-        eprintln!("usage: {} <total_field_ppm> <mask> <echo1,echo2,..> <chi_out> <delta_TE_ms> <B0_T> <Hx> <Hy> <Hz> [merit|nomerit] [linear|exp]", a[0]);
+        eprintln!("usage: {} <total_field_ppm> <mask> <echo1,echo2,..> <chi_out> <delta_TE_ms> <B0_T> <Hx> <Hy> <Hz> [merit|nomerit] [linear|exp] [offset_order]", a[0]);
         std::process::exit(2);
     }
     let num = |i: usize| -> f64 { a[i].parse().unwrap_or_else(|_| panic!("not a number: {}", a[i])) };
@@ -40,6 +40,10 @@ fn main() {
     if a.len() > 11 {
         params.linear = a[11] == "linear";
     }
+    if a.len() > 12 {
+        params.offset_order = a[12].parse().expect("offset_order");
+    }
+    params.validate().unwrap_or_else(|e| panic!("{e}"));
     let t = std::time::Instant::now();
     let chi = tfi(&f.data, &mask, magnitude, &grid, (num(7), num(8), num(9)), &params, |_, _| {});
     eprintln!("tfi: {:.1}s", t.elapsed().as_secs_f64());

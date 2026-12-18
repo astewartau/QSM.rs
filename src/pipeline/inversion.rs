@@ -204,6 +204,7 @@ fn invert(
                 echo_times: scan_echo_times("TFI", config.tfi.te, metadata)?,
                 ..config.tfi.clone()
             };
+            params.validate().map_err(PipelineError::InvalidConfig)?;
             crate::inversion::tfi(field_ppm, mask, mag, &grid, bdir, &params, progress)
         }
         InversionAlgorithm::Ilsqr => {
