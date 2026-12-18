@@ -107,7 +107,7 @@
 //! # Pipeline rules
 //!
 //! The facts above that a configuration can depart from are published as rules in
-//! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `fansi.no-laplacian-multi-echo`, `whqsm.flat-weight-te-spacing`, `whqsm.magnitude-weight-te-spacing`.
+//! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `fansi.no-laplacian-multi-echo`, `whqsm.flat-weight-te-spacing`, `whqsm.magnitude-weight-te-spacing`, `whqsm.single-echo-alpha1`, `whqsm.single-echo-mu1`.
 
 use crate::inversion::admm::{fansi_unit_ee2, prepare_fansi_kernel, FansiKernel};
 use crate::utils::gradient::{bdiv_inplace, fgrad_inplace};
@@ -162,9 +162,36 @@ impl WhQsmWeight {
 #[cfg_attr(feature = "introspection", derive(serde::Serialize))]
 #[derive(Clone, Debug)]
 pub struct WhQsmParams {
-    /// TV regularization weight.
+    /// TV regularization weight. Default 2e-4 (`WH_nlTV.m` has none; see [`Default`]).
+    ///
+    /// WH-QSM regularises the phase in radians at [`te`](Self::te), and a one-echo field (phase /
+    /// TE) is noisier than a multi-echo fit, so the same α1 leaves a one-echo map streaked. On
+    /// QSM-CI's simulated head (7 T, TE 4/12/20/28 ms) cut to one echo, ROMEO field map of that
+    /// echo, the simulation's mask, then V-SHARP, or PDF, iSMV or LBV with
+    /// [`BgRemovalConfig::offset_order`](crate::pipeline::config::BgRemovalConfig::offset_order) 3, then
+    /// WH-QSM with [`WhQsmWeight::FlatInMask`], μ1 = 100·α1, otherwise defaults; χ XSIM
+    /// against the truth at α1 2e-4 / 6e-4 / 2e-3 / 6e-3:
+    ///
+    /// | background removal | echo 1 (4 ms) | echo 2 (12 ms) |
+    /// |---|---|---|
+    /// | V-SHARP | 0.296 / 0.319 / 0.312 / 0.204 | 0.292 / 0.324 / 0.343 / 0.320 |
+    /// | iSMV | 0.171 / 0.199 / 0.217 / 0.171 | 0.236 / 0.272 / 0.292 / 0.274 |
+    /// | LBV | 0.201 / 0.255 / 0.296 / 0.243 | 0.292 / 0.349 / 0.386 / 0.372 |
+    /// | PDF | 0.029 / 0.054 / 0.080 / 0.089 | 0.069 / 0.140 / 0.216 / 0.246 |
+    ///
+    /// Against 6e-4, 2e-3 raised XSIM in 7 of 8 cases (by 0.02 to 0.08) and lowered it in one
+    /// (V-SHARP, echo 1, by 0.008); 6e-3 was below 2e-3 in 6 of 8 (all but PDF, whose one-echo
+    /// maps stay poor). NRMSE fell with every step up to 6e-3 in all 8, as smoothing lowers it;
+    /// by eye 6e-3 is over-smoothed. With all four echoes (multi-echo field, no offset
+    /// removal, the same weight) α1 6e-4 did best after every background removal (V-SHARP /
+    /// iSMV / LBV with a 3-voxel erosion / PDF: 2e-4 0.314 / 0.318 / 0.352 / 0.321, 6e-4 0.335 /
+    /// 0.329 / 0.370 / 0.394, 2e-3 0.317 / 0.298 / 0.340 / 0.387). So the rules
+    /// `whqsm.single-echo-alpha1` and `whqsm.single-echo-mu1` suggest α1 2e-3, μ1 2e-1 with one
+    /// echo, Suggested rather than Recommended because one of the eight cases is worse and the
+    /// measurement is one simulated head. The default is unchanged.
     pub alpha1: f64,
-    /// ADMM penalty for the TV splitting (mu).
+    /// ADMM penalty for the TV splitting (mu). Default 2e-2, `WH_nlTV.m`'s default 100·alpha1;
+    /// the one-echo rule keeps that pairing (see [`alpha1`](Self::alpha1)).
     pub mu1: f64,
     /// ADMM penalty for the data-fidelity splitting.
     pub mu2: f64,
