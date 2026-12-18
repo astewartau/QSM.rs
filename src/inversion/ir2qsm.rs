@@ -38,7 +38,7 @@
 //!   (Discussion). The authors' `Evaluate/test_util.py` does not resample. The pipeline
 //!   ([`InversionConfig::isotropic`](crate::pipeline::InversionConfig::isotropic)) deviates by
 //!   default: on anisotropic voxels it runs IR2QSM on an isotropic grid at the finest voxel size
-//!   and back ([`run_isotropic`](crate::utils::run_isotropic)); measured in [`IsotropicResampling`](crate::utils::IsotropicResampling). `Off`
+//!   and back ([`run_on_network_grid`](crate::utils::run_on_network_grid)); measured in [`IsotropicResampling`](crate::utils::IsotropicResampling). `Off`
 //!   keeps the original's grid.
 //!
 //! # Agreement with the original

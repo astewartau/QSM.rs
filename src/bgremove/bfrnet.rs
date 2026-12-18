@@ -27,7 +27,7 @@
 //!   image resolutions may need retraining" (Discussion). The authors' `BFRnet_demo.m` does not
 //!   resample. The pipeline ([`BgRemovalConfig::isotropic`](crate::pipeline::BgRemovalConfig::isotropic))
 //!   deviates by default: on anisotropic voxels it runs BFRnet on an isotropic grid at the finest
-//!   voxel size and back ([`run_isotropic`](crate::utils::run_isotropic)); measured in [`IsotropicResampling`](crate::utils::IsotropicResampling).
+//!   voxel size and back ([`run_on_network_grid`](crate::utils::run_on_network_grid)); measured in [`IsotropicResampling`](crate::utils::IsotropicResampling).
 //!   `Off` keeps the original's grid.
 //!
 //! # Agreement with the original

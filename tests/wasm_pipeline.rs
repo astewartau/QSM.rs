@@ -900,7 +900,7 @@ fn dl_bfr_iqfm() {
     let m = meta_one_echo();
     let (phases, mags) = (p.phase_refs(), p.mag_refs());
     for tile in [None, Some((8, 4))] {
-        if let Some(local) = on_provided_weights("iqfm", || run_iqfm(&phases[..1], &mags[..1], &p.mask, &m, tile, Default::default(), Default::default())) {
+        if let Some(local) = on_provided_weights("iqfm", || run_iqfm(&phases[..1], &mags[..1], &p.mask, &m, tile, Default::default(), Default::default(), Default::default())) {
             check("iqfm", &local);
         }
     }
@@ -987,7 +987,7 @@ fn dl_inv_iqsm() {
     let (phases, mags) = (p.phase_refs(), p.mag_refs());
     for tile in [None, Some((8, 4))] {
         let chi =
-            on_provided_weights("iqsm", || run_iqsm(&phases[..1], &mags[..1], &p.mask, &m, QsmReference::None, tile, Default::default(), Default::default()));
+            on_provided_weights("iqsm", || run_iqsm(&phases[..1], &mags[..1], &p.mask, &m, QsmReference::None, tile, Default::default(), Default::default(), Default::default()));
         if let Some(chi) = chi {
             check("iqsm", &chi);
         }
@@ -1302,8 +1302,8 @@ mod browser_memory {
         let mg: Vec<&[f64]> = mg.iter().map(Vec::as_slice).collect();
         let label = format!("5 echoes, {}", tile_label(tile));
         measure(id, &label, || match id {
-            "iqfm" => run_iqfm(&ph, &mg, &mask, &s.m, tile, Default::default(), Default::default()),
-            "iqsm" => run_iqsm(&ph, &mg, &mask, &s.m, QsmReference::None, tile, Default::default(), Default::default()),
+            "iqfm" => run_iqfm(&ph, &mg, &mask, &s.m, tile, Default::default(), Default::default(), Default::default()),
+            "iqsm" => run_iqsm(&ph, &mg, &mask, &s.m, QsmReference::None, tile, Default::default(), Default::default(), Default::default()),
             _ => run_iqsm_plus(&ph, &mg, &mask, &s.m, QsmReference::None, tile, Default::default()),
         });
     }

@@ -3,7 +3,7 @@
 //! The networks below work in voxel units (convolutions, a learned Laplacian, a learned background
 //! model) and were trained on (near) 1 mm isotropic data. On an anisotropic grid they see the field
 //! squeezed along the long axis, so what they learned as background or as the dipole pattern no
-//! longer matches it. [`run_isotropic`] runs such a network on an isotropic grid at the scan's
+//! longer matches it. [`run_on_network_grid`](crate::utils::run_on_network_grid) runs such a network on an isotropic grid at the scan's
 //! finest voxel size and takes its output back to the scan's grid. The networks that use it, each
 //! through its pipeline runner, and on by default ([`IsotropicResampling::FinestVoxel`]):
 //!
@@ -47,7 +47,7 @@
 use crate::grid::Grid;
 
 /// Whether a deep-learning network trained on isotropic voxels runs on an isotropic grid
-/// ([`run_isotropic`]).
+/// ([`run_on_network_grid`](crate::utils::run_on_network_grid)).
 ///
 /// The default resamples, for every network that takes it: on anisotropic data the networks
 /// otherwise leave a slow residual (iQFM, BFRnet) or a broad shading (iQSM, iQSM+, NeXtQSM) and
@@ -152,27 +152,6 @@ impl IsotropicPlan {
     }
 }
 
-/// Run `network` (a field-in, map-out network: `network(field, mask, grid)`) on an isotropic grid
-/// when `mode` and the grid call for it ([`IsotropicPlan::new`]), and return its output on the
-/// scan's grid. Otherwise run it on the scan's grid as it is.
-pub fn run_isotropic<E>(
-    field: &[f64],
-    mask: &[u8],
-    grid: &Grid,
-    mode: IsotropicResampling,
-    network: impl FnOnce(&[f64], &[u8], &Grid) -> Result<Vec<f64>, E>,
-) -> Result<Vec<f64>, E> {
-    match IsotropicPlan::new(grid, mode) {
-        None => network(field, mask, grid),
-        Some(plan) => {
-            let iso_mask = plan.mask_to_iso(mask);
-            let iso_field = plan.field_to_iso(field, mask);
-            let out = network(&iso_field, &iso_mask, plan.grid())?;
-            Ok(plan.to_scan(&out, mask))
-        }
-    }
-}
-
 /// Corner-aligned linear zoom of a column-major `(nx, ny, nz)` volume from `from` to `to` voxels:
 /// `scipy.ndimage.zoom(·, order=1)` with `grid_mode=False`, applied one axis at a time.
 fn zoom_linear(data: &[f64], from: [usize; 3], to: [usize; 3]) -> Vec<f64> {
@@ -220,6 +199,7 @@ fn zoom_axis(data: &[f64], dims: [usize; 3], axis: usize, m: usize) -> (Vec<f64>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::b0_aligned::{run_on_network_grid, B0AlignedResampling};
 
     /// An isotropic grid, and one whose rounded isotropic size equals its own, are not resampled;
     /// `Off` never is.
@@ -262,7 +242,7 @@ mod tests {
         let field: Vec<f64> = (0..n).map(|i| (i / 12) as f64 * 0.1 + 1.0).collect();
         let mut mask = vec![1u8; n];
         mask[0] = 0;
-        let out = run_isotropic(&field, &mask, &grid, IsotropicResampling::FinestVoxel, |f, m, g| {
+        let out = run_on_network_grid(&field, &mask, &grid, (0.0, 0.0, 1.0), IsotropicResampling::FinestVoxel, B0AlignedResampling::Off, |f, m, g, _| {
             assert_eq!((g.nz(), f.len(), m.len()), (10, 120, 120));
             Ok::<_, ()>(f.to_vec())
         })
@@ -293,7 +273,7 @@ mod tests {
     #[test]
     fn off_runs_on_the_scan_grid() {
         let grid = Grid::new(2, 2, 2, 1.0, 1.0, 2.0);
-        let out = run_isotropic(&[1.0; 8], &[1; 8], &grid, IsotropicResampling::Off, |f, _, g| {
+        let out = run_on_network_grid(&[1.0; 8], &[1; 8], &grid, (0.0, 0.0, 1.0), IsotropicResampling::Off, B0AlignedResampling::Off, |f, _, g, _| {
             assert_eq!(g.nz(), 2);
             Ok::<_, ()>(f.iter().map(|v| v * 2.0).collect())
         })
