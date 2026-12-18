@@ -613,6 +613,8 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("inversion.ilsqr.pad_mm", "iLSQR's padding, mm (IlsqrParams::pad_mm); only with iLSQR"),
     ("inversion.ilsqr.precision", "iLSQR's arithmetic: double or single (IlsqrPrecision); with iLSQR, or QSMART inverting with iLSQR"),
     ("inversion.whqsm.weight", "WH-QSM's data weight: flat, flat-in-mask, max-normalised or in-vivo (WhQsmWeight); only with WH-QSM"),
+    ("inversion.whqsm.alpha1", "WH-QSM's TV regularisation weight (WhQsmParams::alpha1); only with WH-QSM"),
+    ("inversion.whqsm.mu1", "WH-QSM's ADMM penalty for the TV splitting (WhQsmParams::mu1); only with WH-QSM"),
     ("inversion.ndi.auto_stop", "NDI stops by FANSI ndi_auto's cone-energy criterion (NdiParams::auto_stop, bool); only with NDI"),
     ("inversion.ndi.tau", "NDI's gradient-descent step (NdiParams::tau); only with NDI"),
     ("inversion.ndi.alpha", "NDI's L2 regularisation weight (NdiParams::alpha); only with NDI"),
@@ -921,6 +923,8 @@ pub fn current(input: &RuleInput, facts: &ScanFacts, setting: &str) -> Option<Ve
                 crate::inversion::WhQsmWeight::FlatInMask => "flat-in-mask",
             }),
         ),
+        "inversion.whqsm.alpha1" => gated(alg(&[A::Whqsm]), Current::Number(c.inversion.whqsm.alpha1)),
+        "inversion.whqsm.mu1" => gated(alg(&[A::Whqsm]), Current::Number(c.inversion.whqsm.mu1)),
         "inversion.star.te" => gated(alg(&[A::Star]), Current::Choice(echo_time_id(c.inversion.star.te))),
         "inversion.fansi.te" => {
             gated(alg(&[A::Fansi, A::FansiTgv]), Current::Choice(echo_time_id(c.inversion.fansi.te)))
@@ -1308,6 +1312,8 @@ const STI_GUI_MASK_SOURCE: &str = "STI Suite 3.0 QSM_GUI driven headless with ev
 /// HEIDI's cone fill is on (`inversion.apply_heidi`): the trigger of the `heidi.*` rules.
 /// NDI stops by FANSI `ndi_auto.m`'s criterion.
 const NDI_AUTO_STOP: Condition = method("inversion.ndi.auto_stop", &[Bool(true)]);
+const WHQSM_SINGLE_ECHO_REASON: &str = "A one-echo field is noisier than a multi-echo fit, and WH-QSM streaks at its default regularisation. On the simulated head cut to one echo, alpha1 2e-3 (mu1 100 times that, as the defaults pair them) raised XSIM in 7 of 8 background removal and echo cases, by 0.02-0.08, and lowered it by 0.008 in one";
+const WHQSM_SINGLE_ECHO_SOURCE: &str = "QSM.rs WhQsmParams::alpha1 docs (QSM-CI simulated head cut to echo 1 or echo 2)";
 const NDI_AUTO_REASON: &str = "With auto-stop, NDI runs as FANSI's auto-stopping version, whose authors use step 1, alpha 1e-6 and up to 500 iterations";
 const NDI_AUTO_SOURCE: &str = "FANSI-toolbox 93044a3 Inversion/eNDI/ndi_auto.m L32-36 (alpha 1E-6), \
     L43-47 (tau 1.0), L55-59 (num_iter 500); decision 203";
@@ -2230,6 +2236,14 @@ pub static RULES: &[Rule] = &[
         "inversion.whqsm.weight", &[Choice("flat-in-mask")],
         "Weighting the data inside the brain only removes smooth shading that data outside the brain adds. It did better after every background removal on the simulated head and was more consistent across scanners",
         "QSM.rs inversion::whqsm WhQsmWeight::FlatInMask docs (#437); decision 120"),
+    // WH-QSM regularises in radians at the echo time it converts at, and one echo's field is
+    // noisier than a multi-echo fit's. Suggested, not Recommended: on the simulated head cut to one
+    // echo α1 2e-3 did better in 7 of 8 background removal × echo cases and worse in 1 (V-SHARP,
+    // echo 1), and with 4 echoes the default region (6e-4) did better.
+    suggest("whqsm.single-echo-alpha1", &[inv(&[Choice("whqsm")]), fact_at_most(Fact::EchoCount, 1.0)],
+        "inversion.whqsm.alpha1", &[Number(2e-3)], WHQSM_SINGLE_ECHO_REASON, WHQSM_SINGLE_ECHO_SOURCE),
+    suggest("whqsm.single-echo-mu1", &[inv(&[Choice("whqsm")]), fact_at_most(Fact::EchoCount, 1.0)],
+        "inversion.whqsm.mu1", &[Number(2e-1)], WHQSM_SINGLE_ECHO_REASON, WHQSM_SINGLE_ECHO_SOURCE),
     // ---------------------------------------------------------------- Echo time of the ppm↔rad conversion (#276)
     // With one echo every choice is the same time, so these need several.
     measured_better("fansi.te-spacing", &[inv(&[Choice("fansi"), Choice("fansi-tgv")]), MULTI_ECHO],
@@ -2562,6 +2576,31 @@ mod tests {
         assert!(RULES.iter().all(|r| r.id != "whqsm.flat-in-mask-in-vivo"));
     }
 
+    /// WH-QSM's one-echo α1 and μ1 are offered, not preselected, only with one echo, and the
+    /// defaults stay WH_nlTV.m's pairing.
+    #[test]
+    fn whqsm_single_echo_is_suggested_for_one_echo_only() {
+        let p = crate::inversion::WhQsmParams::default();
+        assert_eq!((p.alpha1, p.mu1), (2e-4, 2e-2));
+        let ids = ["whqsm.single-echo-alpha1", "whqsm.single-echo-mu1"];
+        for id in ids {
+            let rule = RULES.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(rule.strength, Strength::Suggested, "{id}");
+        }
+        let fired = |case: &Case| -> Vec<&str> {
+            evaluate(&case.input(), &case.facts).into_iter().map(|f| f.rule.id).filter(|r| ids.contains(r)).collect()
+        };
+        let mut case = Case::new(inversion(InversionAlgorithm::Whqsm));
+        assert!(fired(&case).is_empty(), "4 echoes");
+        case.facts.echo_count = None;
+        assert!(fired(&case).is_empty(), "echo count unknown");
+        case.facts.echo_count = Some(1);
+        assert_eq!(fired(&case), ids);
+        case.cfg.inversion.whqsm.alpha1 = 2e-3;
+        case.cfg.inversion.whqsm.mu1 = 2e-1;
+        assert!(fired(&case).is_empty());
+    }
+
     /// With HEIDI on, every inversion but LSQR gets a `heidi.*` finding that offers LSQR (the
     /// authors' seed): at least as the authors' setting, more strongly for the regularised and
     /// the total-field methods.
@@ -2810,6 +2849,8 @@ mod tests {
             ("ndi-auto.alpha", Case::new(|c| { inversion(I::Ndi)(c); c.cfg.inversion.ndi.auto_stop = true })),
             ("ndi-auto.max-iter", Case::new(|c| { inversion(I::Ndi)(c); c.cfg.inversion.ndi.auto_stop = true })),
             ("whqsm.flat-in-mask", Case::new(inversion(I::Whqsm))),
+            ("whqsm.single-echo-alpha1", Case::new(|c| { inversion(I::Whqsm)(c); c.facts.echo_count = Some(1) })),
+            ("whqsm.single-echo-mu1", Case::new(|c| { inversion(I::Whqsm)(c); c.facts.echo_count = Some(1) })),
             ("l1qsm.te-first", Case::new(|c| { inversion(I::L1qsm)(c); c.cfg.inversion.l1qsm.te = crate::EchoTime::Sum })),
             ("whqsm.flat-weight-te-spacing", Case::new(|c| { inversion(I::Whqsm)(c); c.cfg.inversion.whqsm.te = crate::EchoTime::Spacing })),
             ("whqsm.magnitude-weight-te-spacing", Case::new(|c| {
