@@ -763,6 +763,11 @@ pub struct BgRemovalConfig {
     /// proposed only for single-echo field maps: the `bgremove.single-echo-offset` rule proposes
     /// order 3 with one echo and PDF, iSMV or LBV. Lower orders were not measured here.
     pub offset_order: usize,
+    /// BFRnet on an isotropic grid at the finest voxel size when the scan's voxels are
+    /// anisotropic, and back ([`run_isotropic`](crate::utils::run_isotropic)). On by default: a
+    /// deviation from the original, which runs on the scan's grid; see [`crate::bgremove::bfrnet`].
+    /// Ignored by the classical methods.
+    pub isotropic: crate::utils::IsotropicResampling,
 }
 
 impl Default for BgRemovalConfig {
@@ -783,6 +788,7 @@ impl Default for BgRemovalConfig {
             polish_mask: false,
             ukb_mask_trim: false,
             offset_order: 0,
+            isotropic: Default::default(),
         }
     }
 }
@@ -832,6 +838,14 @@ pub struct InversionConfig {
     /// the dispatcher converts it to a [`crate::inversion::TileConfig`]. Ignored by the
     /// natively-patch-based nets (autoqsm/qsmgan) and by non-DL algorithms.
     pub tile: Option<(usize, usize)>,
+    /// NeXtQSM, QSMnet, QSMGAN, IR2QSM and MoDL-QSM on an isotropic grid at the finest voxel size
+    /// when the scan's voxels are anisotropic, and back
+    /// ([`run_isotropic`](crate::utils::run_isotropic)). On by default: a deviation from those
+    /// originals, which run on the scan's grid; the measured reason is in
+    /// [`IsotropicResampling`](crate::utils::IsotropicResampling). iQSM, iQSM+ and iQFM take theirs
+    /// as an argument of [`run_iqsm`](super::run_iqsm), [`run_iqsm_plus`](super::run_iqsm_plus) and
+    /// [`run_iqfm`](super::run_iqfm). Ignored by the other methods.
+    pub isotropic: crate::utils::IsotropicResampling,
 }
 
 impl InversionConfig {
@@ -958,6 +972,7 @@ impl Default for InversionConfig {
             apply_heidi: false,
             heidi: HeidiParams::default(),
             tile: None,
+            isotropic: Default::default(),
         }
     }
 }

@@ -200,7 +200,9 @@ pub fn run_bg_removal_trimmed(
             )?
         }
         BgRemovalAlgorithm::Bfrnet => {
-            let local = run_bfrnet(field_ppm, mask, &grid, config.tile, progress)?;
+            let local = crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, |f, m, g| {
+                run_bfrnet(f, m, g, config.tile, progress)
+            })?;
             (local, mask.to_vec())
         }
     };
