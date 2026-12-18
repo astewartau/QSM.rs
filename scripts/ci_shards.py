@@ -53,7 +53,7 @@ SECONDS = {
     "chisep_relaxometry_qsmci": 253, "chisep_xsepnet": 823,
     "models_onnx": 60, "multislice_2d": 1, "oblique_sagittal": 1,
     "test_bet": 2, "test_bgremove_ismv": 11, "test_bgremove_lbv": 12,
-    "test_bgremove_pdf": 20, "test_bgremove_pdf_oblique": 180, "test_bgremove_resharp": 80, "test_bgremove_sharp": 2,
+    "test_bgremove_pdf": 20, "test_bgremove_pdf_oblique": 1200, "test_bgremove_resharp": 80, "test_bgremove_sharp": 2,
     "test_bgremove_vsharp": 6, "test_bgremove_vsharp_deconvolve": 6,
     "test_bias_correction": 4, "test_combined_tfi": 100, "test_combined_tgv": 195,
     "test_dl_autoqsm": 295, "test_dl_bfrnet": 281, "test_dl_hdbet": 58, "test_dl_iqfm": 21,
