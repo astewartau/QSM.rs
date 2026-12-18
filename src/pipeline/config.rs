@@ -733,6 +733,36 @@ pub struct BgRemovalConfig {
     /// Off by default; the `uk-biobank` toolbox pipeline turns it on
     /// ([`reference_pipelines`](super::reference_pipelines)).
     pub ukb_mask_trim: bool,
+    /// After background removal, subtract the least-squares polynomial of this degree over the
+    /// stage's output mask from the local field ([`remove_polynomial`](crate::utils::remove_polynomial)),
+    /// last, after [`polish_mask`](Self::polish_mask) and [`ukb_mask_trim`](Self::ukb_mask_trim).
+    /// 0 (default) leaves the local field as the method made it; 1 to 3 otherwise.
+    ///
+    /// Not part of any method: an extension for single-echo field maps. A multi-echo fit removes
+    /// each echo's initial phase φ0; a single-echo field map (phase / TE) keeps φ0/TE, which is
+    /// smooth but not harmonic. PDF, iSMV and LBV remove only a harmonic background (and keep the
+    /// brain's edge), so φ0's non-harmonic part stays in the local field and the inversion turns
+    /// it into a smooth bright or dark centre in χ. SHARP-type methods (V-SHARP, SHARP, RESHARP)
+    /// already suppress it with their SMV high-pass. TFI, which has no background removal stage,
+    /// solves the offset itself ([`TfiParams::offset_order`](crate::inversion::TfiParams::offset_order)).
+    ///
+    /// Measured on the QSM-CI simulated head (164×205×205, 7 T, TE 4/12/20/28 ms; its phase carries
+    /// a φ0), ROMEO field map of one echo or of all four, the simulation's mask, RTS, otherwise
+    /// defaults. χ XSIM, then NRMSE (both demeaned in the mask), against the true χ, without and
+    /// with order 3:
+    ///
+    /// | method | echo 1 (4 ms) | echo 2 (12 ms) | 4 echoes (no φ0) |
+    /// |---|---|---|---|
+    /// | PDF | 0.044, 443 % → 0.069, 279 % | 0.136, 181 % → 0.180, 142 % | 0.310, 102 % → 0.293, 103 % |
+    /// | iSMV | 0.034, 364 % → 0.130, 104 % | 0.114, 138 % → 0.208, 82 % | 0.251, 74 % → 0.228, 78 % |
+    /// | LBV | 0.043, 425 % → 0.172, 119 % | 0.139, 158 % → 0.285, 85 % | 0.297, 83 % → 0.290, 84 % |
+    ///
+    /// On one echo it roughly doubles XSIM. On a field with no φ0 it costs 0.007 to 0.023 XSIM:
+    /// iSMV and LBV leave a low-order residual of their own, and the fit also takes out the
+    /// lowest-order part of the brain's own field. That trade-off is why it is off by default and
+    /// proposed only for single-echo field maps: the `bgremove.single-echo-offset` rule proposes
+    /// order 3 with one echo and PDF, iSMV or LBV. Lower orders were not measured here.
+    pub offset_order: usize,
 }
 
 impl Default for BgRemovalConfig {
@@ -752,6 +782,7 @@ impl Default for BgRemovalConfig {
             erode_voxels: 0,
             polish_mask: false,
             ukb_mask_trim: false,
+            offset_order: 0,
         }
     }
 }

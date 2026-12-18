@@ -62,6 +62,10 @@ pub fn run_bg_removal_trimmed(
     metadata.require_contiguous_slices()?;
     let grid = metadata.grid();
     let n_voxels = grid.n_total();
+    if config.offset_order > crate::utils::polynomial::MAX_POLYNOMIAL_ORDER {
+        return Err(PipelineError::InvalidConfig(format!(
+            "background removal offset_order = {} is out of range: must be 0 to 3", config.offset_order)));
+    }
 
     if field_ppm.len() != n_voxels {
         return Err(PipelineError::DimensionMismatch {
@@ -216,6 +220,14 @@ pub fn run_bg_removal_trimmed(
     let eroded_mask = match reliability {
         Some(r) => r.trim(&eroded_mask, &grid, &crate::utils::UKB_TRIM_LOCAL),
         None => eroded_mask,
+    };
+
+    // A single echo's phase offset (BgRemovalConfig::offset_order).
+    let local_field = if config.offset_order > 0 {
+        crate::utils::remove_polynomial(&local_field, &eroded_mask, grid.dims, config.offset_order)
+            .map_err(|e| PipelineError::InvalidConfig(format!("background removal offset_order: {}", e.0)))?
+    } else {
+        local_field
     };
 
     Ok(BgRemovalResult {

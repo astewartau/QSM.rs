@@ -55,9 +55,11 @@ pub mod special;
 pub mod wavelet;
 pub mod fdlibm;
 pub mod portable_math;
+pub mod polynomial;
 
 pub use gradient::*;
 pub use padding::*;
+pub use polynomial::{fit_polynomial, remove_polynomial};
 pub use multi_echo::*;
 pub use fit_ppm_complex_te::*;
 pub use bias_correction::*;
