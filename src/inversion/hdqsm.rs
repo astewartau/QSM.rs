@@ -77,13 +77,18 @@ use crate::Grid;
 #[cfg_attr(feature = "introspection", derive(serde::Serialize))]
 #[derive(Clone, Debug)]
 pub struct HdQsmParams {
-    /// L2-stage TV weight, for a field in ppm and the magnitude weight (default 3e-5).
+    /// L2-stage TV weight, for a field in ppm and the magnitude weight (default 6e-6).
     ///
     /// HDQSM.m requires it and gives no default; its example uses 10^-4.785 (1.6e-5) and the
-    /// paper's 2019-challenge reconstructions 6.3e-6, both on simulated data. 3e-5 was chosen
-    /// from a sweep (1e-6 to 1e-4) on the 2016 challenge (COSMOS reference: best correlation,
-    /// 0.76, NRMSE 73%), the 2019-style simulation (NRMSE 39%) and ten travelling-head scans
-    /// (stable on all of them, with less noise than the mask-weighted 1e-4 the port used).
+    /// paper's 2019-challenge reconstructions 6.3e-6, both on simulated data. 6e-6 is the best
+    /// value of a sweep (1e-6 to 3e-5, `mu1_l2 = 100 * alpha_l2`, after ROMEO and V-SHARP or PDF)
+    /// on QSM-CI's simulated head (7 T, 4 echoes) and the 2019-challenge head re-simulated at 3 T
+    /// with qsm-forward (5 echoes from TE 5 ms; 8 echoes from TE 3.6 ms): its XSIM is within 0.017
+    /// of the best in all six cases and 0.03 to 0.16 above 3e-5, which over-smooths (fine detail
+    /// 0.60 to 0.92 of the true χ's, against 0.81 to 1.31 at 6e-6). RMSE rises as the map keeps
+    /// more detail (QSM-CI simulation: 25.2 to 29.7 ppb after PDF, 24.4 to 25.0 ppb after
+    /// V-SHARP). Below 3e-6 XSIM falls and the maps get noisy. HD-QSM works in ppm, so the best
+    /// value does not move with the echo times.
     pub alpha_l2: f64,
     /// L2-stage gradient-consistency ADMM weight; `None` is `100 * alpha_l2`.
     ///
@@ -110,7 +115,7 @@ pub struct HdQsmParams {
 impl Default for HdQsmParams {
     fn default() -> Self {
         Self {
-            alpha_l2: 3e-5,
+            alpha_l2: 6e-6,
             mu1_l2: None,
             mu2: 1.0,
             max_iter_l1: 20,
