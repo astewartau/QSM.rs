@@ -526,7 +526,7 @@ fn run_xqsm(
 ///
 /// `isotropic` runs it on an isotropic grid when the voxels are anisotropic
 /// ([`run_isotropic`](crate::utils::run_isotropic); default on, a deviation from the original,
-/// which runs on the scan's grid: see [`crate::inversion::nextqsm`]).
+/// which runs on the scan's grid: see [`crate::inversion::nextqsm`](mod@crate::inversion::nextqsm)).
 #[cfg(feature = "onnx")]
 pub fn run_nextqsm(
     total_field_ppm: &[f64],
@@ -826,7 +826,7 @@ fn phase_network_isotropic(
 /// `isotropic` runs each echo on an isotropic grid when the voxels are anisotropic, as the iQSM+
 /// authors do ([`IsotropicResampling`](crate::utils::IsotropicResampling); default on). A
 /// deviation from iQSM's Python, which runs on the scan's grid (its MATLAB demo resamples); see
-/// [`crate::inversion::iqsm`].
+/// [`crate::inversion::iqsm`](mod@crate::inversion::iqsm).
 #[cfg(feature = "onnx")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_iqsm(
@@ -925,7 +925,7 @@ pub fn run_iqsm_plus(
 /// Requires the `onnx` feature + `iqfm` weights.
 ///
 /// `isotropic` runs each echo on an isotropic grid when the voxels are anisotropic, as for
-/// [`run_iqsm`] (default on; a deviation from the original: see [`crate::inversion::iqfm`]).
+/// [`run_iqsm`] (default on; a deviation from the original: see [`crate::inversion::iqfm`](mod@crate::inversion::iqfm)).
 #[cfg(feature = "onnx")]
 pub fn run_iqfm(
     phases: &[&[f64]],

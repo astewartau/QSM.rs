@@ -765,7 +765,7 @@ pub struct BgRemovalConfig {
     pub offset_order: usize,
     /// BFRnet on an isotropic grid at the finest voxel size when the scan's voxels are
     /// anisotropic, and back ([`run_isotropic`](crate::utils::run_isotropic)). On by default: a
-    /// deviation from the original, which runs on the scan's grid; see [`crate::bgremove::bfrnet`].
+    /// deviation from the original, which runs on the scan's grid; see [`crate::bgremove::bfrnet`](mod@crate::bgremove::bfrnet).
     /// Ignored by the classical methods.
     pub isotropic: crate::utils::IsotropicResampling,
 }

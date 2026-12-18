@@ -23,7 +23,10 @@
 //!
 //! - **Resampling:** `inference.py:443-471` (and `legacy/matlab/iQSM_plus.m:175-210`) interpolates
 //!   anisotropic phase to an isotropic grid at the finest voxel size in the complex domain whenever
-//!   the rounded grid would change. This crate does not resample.
+//!   the rounded grid would change. The pipeline runner
+//!   ([`run_iqsm_plus`](crate::pipeline::run_iqsm_plus)) does the same by default, per echo
+//!   ([`IsotropicResampling`](crate::utils::IsotropicResampling)); this function runs on the grid it
+//!   is given.
 //! - **Phase masking:** `inference.py:425` and `legacy/matlab/fcns/Save_Input_iQSMplus.m` multiply
 //!   the phase by the *unmodified* mask before erosion. This crate does not; with an erosion radius
 //!   of at least 1 that cannot change the result, since the 3×3×3 LoT stencil only reaches voxels

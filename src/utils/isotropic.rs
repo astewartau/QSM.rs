@@ -11,10 +11,16 @@
 //!   (`sunhongfu/iQSM_Plus` `inference.py:483-528` and `:601-630` @1ff4c1f; MATLAB
 //!   `legacy/matlab/iQSM_plus.m:175-210`). Without it the port departs from its original on such
 //!   data.
-//! - **iQSM, iQFM, NeXtQSM, BFRnet, QSMnet, QSMGAN, IR2QSM, MoDL-QSM**: a deviation from the
-//!   originals, which do not resample (iQSM's MATLAB demo does; its Python does not). The measured
-//!   reason is in each runner's docs and in [`IsotropicResampling`]; `Off` keeps the originals'
-//!   behaviour for parity.
+//! - **QSMGAN**: its authors zoom 0.8×0.8×1 mm scans to 0.8 mm isotropic and back
+//!   (`utils/data.py:201,221`, `predict.py:112`); the same here.
+//! - **iQSM, iQFM**: as iQSM's MATLAB demo (`demo_single_echo.m:52-60`); its Python does not
+//!   resample.
+//! - **QSMnet, MoDL-QSM**: their authors require 1 mm isotropic input (QSMnet: before phase
+//!   processing; MoDL-QSM's `inter_data`, by k-space, to 1 mm). This step is the part of that the
+//!   network's stage can do: isotropic, at the finest voxel size, linear.
+//! - **NeXtQSM, BFRnet, IR2QSM**: a deviation from the originals, which run on the scan's grid.
+//!
+//! The measured reason is in [`IsotropicResampling`]; `Off` keeps each port's own behaviour.
 //!
 //! # What is done (the authors' iQSM+ steps)
 //!

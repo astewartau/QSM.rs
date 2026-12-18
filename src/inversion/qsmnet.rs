@@ -22,8 +22,11 @@
 //! - **Phase processing:** FSL BET brain extraction, STI Suite Laplacian unwrapping, STI Suite
 //!   3D V-SHARP background removal.
 //! - **Resolution:** data at another resolution "need to" be interpolated to 1 mm isotropic
-//!   (e.g. Fourier zero-padding/truncation) *before* phase processing. This crate does not
-//!   resample; the caller must.
+//!   (e.g. Fourier zero-padding/truncation) *before* phase processing. This function does not
+//!   resample. The pipeline ([`InversionConfig::isotropic`](crate::pipeline::InversionConfig::isotropic),
+//!   on by default) runs QSMnet on an isotropic grid at the finest voxel size when the voxels are
+//!   anisotropic ([`run_isotropic`](crate::utils::run_isotropic)): the part of the authors' requirement the inversion stage can meet (the
+//!   phase processing before it stays on the scan's grid, and the grid is not changed to 1 mm).
 //! - **Units:** the V-SHARP tissue phase is converted to ppm as `phase / (ΣTE · B0 · γ)`
 //!   (`save_input_data_for_QSMnet.m:22`), i.e. the field in ppm this module takes.
 //! - **Output:** `Code/inference.py` crops but does not multiply by the mask; this crate does.

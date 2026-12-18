@@ -35,7 +35,11 @@
 //! - **Training data:** 14,400 64³ patches of 1 mm isotropic 3T χ maps (best-path unwrapping,
 //!   RESHARP, iLSQR), with local fields simulated by the forward model, as for xQSM.
 //! - **Testing:** only 1 mm isotropic 3T data; the authors state other resolutions are untested
-//!   (Discussion). The authors' `Evaluate/test_util.py` does not resample.
+//!   (Discussion). The authors' `Evaluate/test_util.py` does not resample. The pipeline
+//!   ([`InversionConfig::isotropic`](crate::pipeline::InversionConfig::isotropic)) deviates by
+//!   default: on anisotropic voxels it runs IR2QSM on an isotropic grid at the finest voxel size
+//!   and back ([`run_isotropic`](crate::utils::run_isotropic)); measured in [`IsotropicResampling`](crate::utils::IsotropicResampling). `Off`
+//!   keeps the original's grid.
 //!
 //! # Agreement with the original
 //!

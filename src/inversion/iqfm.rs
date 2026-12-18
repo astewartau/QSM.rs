@@ -19,7 +19,8 @@
 //!
 //! Identical to [iQSM](mod@crate::inversion::iqsm#reference-pipeline): the authors run iQFM through the
 //! same `run_iqsm` (`sunhongfu/iQSM` `inference.py:139-237`), which requires a brain mask for the
-//! iQFM output (README).
+//! iQFM output (README). The anisotropic-voxel resampling is iQSM's too
+//! ([`run_iqfm`](crate::pipeline::run_iqfm), on by default).
 //!
 //! # Agreement with the original
 //!
