@@ -2105,7 +2105,7 @@ pub static RULES: &[Rule] = &[
     },
     discourage("pdf.space-oblique", &[bg(PDF), OBLIQUE_B0], "bg_removal.pdf.space",
         &[Choice("imagespace")], Choice("kspace"), Basis::Measured,
-        "With B0 oblique to the voxel grid, PDF's image-space dipole kernel fits a different background than the k-space kernel. On the simulated head tilted 10° and 30°, the k-space kernel's local field and susceptibility were much closer to the truth",
+        "On the simulated head tilted 10° and 30° to the voxel grid, with PDF near convergence, the k-space kernel gave the same result as with no tilt while the image-space kernel was worse at both tilts on every measure. At the default 30 iterations the solver's stopping point mattered more than the kernel",
         "QSM.rs PdfParams::space docs (QSM-CI simulated head resampled onto tilted grids, \
          test_bgremove_pdf_oblique); PDF.m:32-34,81-85, MEDI toolbox 2024.11.26"),
     // A settings file from before the multigrid port can hold the SOR solver's 1e-6, a relative

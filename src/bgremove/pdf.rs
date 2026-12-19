@@ -45,10 +45,13 @@
 //! principle 3). The image-space kernel is the Fourier transform of the dipole field sampled on
 //! the padded box, which differs from the continuous dipole response at low spatial frequencies
 //! (its value at k = 0 is the sum of the sampled field over the box, where the k-space kernel's is
-//! 0), so the background it fits differs too. On QSM-CI's simulated head resampled onto grids
-//! tilted to B0, the k-space kernel's local field and χ are much closer to the truth (see
-//! [`PdfParams::space`] for the numbers). With B0 along an axis both settings run the k-space
-//! kernel, so axial scans give the same bits as before.
+//! 0), so the background it fits differs too, and the difference depends on how the grid is
+//! oriented to B0; the analytic kernel's response does not. On QSM-CI's simulated head
+//! resampled onto grids tilted 10° and 30° to B0, with CG near convergence, the k-space kernel
+//! gives the same local field error at every tilt as at 0°, and the image-space kernel is worse
+//! at both tilts on every metric; at PDF's default 30 iterations the CG stopping point
+//! dominates instead (numbers in [`PdfParams::space`]). With B0 along an axis both settings run
+//! the k-space kernel, so axial scans give the same result with either.
 //!
 //! **Odd axes without padding.** With `n_pad = 0`, an axis with an odd number of voxels is not padded to an even size, and
 //! `dipole_kernel.m` then builds its grid as `-N/2:N/2-1`, half a voxel off the sample points.
@@ -177,12 +180,39 @@ pub struct PdfParams {
     /// default is a deviation (module docs, *Deviations*). With B0 along an axis this setting
     /// has no effect.
     ///
-    /// Measured on QSM-CI's simulated head (QSM Challenge 2.0, B0 along z): its total field,
-    /// mask, true local field and χ resampled onto grids rotated about the x axis, so B0 is
-    /// oblique to the voxel grid, then PDF at its other defaults and RTS
-    /// (`test_bgremove_pdf_oblique`, CI run of PR astewartau/QSM.rs#514):
+    /// Measured on QSM-CI's simulated head (QSM Challenge 2.0, 7 T, B0 along z): its total
+    /// field, noise map, mask, true local field and χ resampled onto grids rotated 10° and 30°
+    /// about the x axis, so B0 is oblique to the voxel grid, then PDF with each kernel and RTS
+    /// (`test_bgremove_pdf_oblique`; astewartau/QSM.rs#514, CI run 50412580390). Local field
+    /// against the tilted true local field, χ against the tilted true χ; NRMSE is the challenge
+    /// NRMSE in %:
     ///
-    /// MEASUREMENT_TABLE
+    /// | Tilt | CG (`n_cg`, `tol`) | Kernel | Field NRMSE | Field XSIM | χ NRMSE | χ XSIM |
+    /// |---|---|---|---|---|---|---|
+    /// | 0° | 300, 1e-5 | both | 58.0 | 0.847 | 64.1 | 0.509 |
+    /// | 10° | 300, 1e-5 | k-space | 58.2 | 0.835 | 63.8 | 0.497 |
+    /// | 10° | 300, 1e-5 | image-space | 69.9 | 0.780 | 70.6 | 0.434 |
+    /// | 30° | 300, 1e-5 | k-space | 58.2 | 0.835 | 64.4 | 0.486 |
+    /// | 30° | 300, 1e-5 | image-space | 69.3 | 0.766 | 72.0 | 0.412 |
+    /// | 0° | 300, 0.1 | both | 84.7 | 0.861 | 74.3 | 0.516 |
+    /// | 10° | 300, 0.1 | k-space | 90.6 | 0.842 | 76.9 | 0.500 |
+    /// | 10° | 300, 0.1 | image-space | 76.0 | 0.789 | 71.9 | 0.447 |
+    /// | 30° | 300, 0.1 | k-space | 82.9 | 0.840 | 74.0 | 0.484 |
+    /// | 30° | 300, 0.1 | image-space | 75.0 | 0.788 | 71.7 | 0.438 |
+    /// | 0° | 30, 0.1 (default) | both | 100.6 | 0.858 | 81.5 | 0.513 |
+    /// | 10° | 30, 0.1 | k-space | 108.9 | 0.837 | 85.6 | 0.495 |
+    /// | 10° | 30, 0.1 | image-space | 117.4 | 0.835 | 90.7 | 0.492 |
+    /// | 30° | 30, 0.1 | k-space | 125.2 | 0.826 | 95.0 | 0.466 |
+    /// | 30° | 30, 0.1 | image-space | 110.7 | 0.829 | 85.8 | 0.468 |
+    ///
+    /// Near convergence the k-space kernel gives the same result at 0°, 10° and 30°, as it
+    /// should, since the analytic kernel does not depend on how the grid is oriented, while the
+    /// image-space kernel is worse at both tilts on every metric. At 300 iterations with `tol`
+    /// 0.1 XSIM favours the k-space kernel and NRMSE the image-space kernel. At the default 30
+    /// iterations the CG stopping point dominates, and which kernel is ahead depends on the tilt.
+    /// The resampling sets a floor under the tilted rows: the true local field taken to the
+    /// tilted grid and back is 25.5 % (10°) and 24.9 % (30°) from the truth, and RTS on the
+    /// tilted true local field gives χ NRMSE 40.1 % and 41.3 % (41.5 % at 0°).
     ///
     /// So `imagespace` on an oblique B0 is discouraged (rule `pdf.space-oblique`). The MEDI
     /// toolbox pipeline keeps it as the authors' setting (rule `medi.pdf-imagespace`, triggered by
