@@ -487,8 +487,8 @@ pub enum ReferenceRegion {
     /// and 44, [`crate::segment`]): UK Biobank's CSF region, `T1_unbiased_ventmask` from its
     /// BIANCA step (`bb_QSM_IDPs` l. 44-57, pipeline v1.5), which covers the lateral ventricles;
     /// rule `ukb.reference-ventricles`. UK Biobank measures on that mask in T1 space, eroded by
-    /// a 1 mm sphere; a host measures on its segmentation on the map's grid (the pipeline's
-    /// `differences`).
+    /// a 1 mm sphere ([`QsmPipelineConfig::reference_erosion_mm`]); a host measures on its
+    /// segmentation on the map's grid (the pipeline's `differences`).
     LateralVentricles,
 }
 
@@ -1677,6 +1677,12 @@ pub struct QsmPipelineConfig {
     /// The statistic of the region a [`QsmReference::Region`] reference subtracts (default
     /// [`RegionStatistic::Mean`]); only with that reference.
     pub reference_statistic: RegionStatistic,
+    /// The radius, in mm, of the sphere a [`QsmReference::Region`] reference's region is eroded by
+    /// before its statistic is measured ([`erode_sphere_mm`](crate::utils::erode_sphere_mm), FSL's
+    /// `-kernel sphere r -ero`); default 0, no erosion. UK Biobank erodes its ventricle mask by
+    /// 1 mm (`bb_QSM_IDPs` l. 56-59, pipeline v1.5; rule `ukb.reference-erosion`). Only with
+    /// that reference.
+    pub reference_erosion_mm: f64,
     /// Reconstruct a QSM for each echo instead of one from the echo-combined field (see
     /// [`super::per_echo`]): each echo's phase is unwrapped and divided by its own echo time
     /// ([`super::per_echo::run_field_mapping_per_echo`]), and background removal, inversion and
@@ -1704,6 +1710,7 @@ impl Default for QsmPipelineConfig {
             reference: QsmReference::Mean,
             reference_region: ReferenceRegion::Other,
             reference_statistic: RegionStatistic::Mean,
+            reference_erosion_mm: 0.0,
             qsm_per_echo: false,
             tukey_window: 0.0,
         }

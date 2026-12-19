@@ -1,6 +1,7 @@
 //! Binary mask morphology on 3D volumes (Fortran order, `x + y*nx + z*nx*ny`).
 //!
 //! - [`erode_mask`] / [`dilate_mask`] — iterated 6-connected erosion and dilation
+//! - [`erode_sphere_mm`] — one erosion by a sphere of a radius in mm (FSL's `-kernel sphere r -ero`)
 //! - [`morphological_close`] — closing with a spherical structuring element
 //! - [`fill_holes`] — fill enclosed background components up to a size limit
 //! - [`signal_gated_erosion`] — erode only low-signal boundary voxels ([`signal_erosion`])
@@ -48,6 +49,60 @@ pub fn erode_mask(mask: &[u8], grid: &Grid, iterations: usize) -> Vec<u8> {
         current = eroded;
     }
     current
+}
+
+/// Erode a binary mask once by a sphere of `radius_mm` on the voxel grid, as FSL's
+/// `fslmaths mask -kernel sphere r -ero`: a voxel stays only if every voxel of the kernel around
+/// it is in the mask. The kernel is the voxels whose centres lie within `radius_mm` of the
+/// centre, in mm with the grid's voxel size (`(dx·vx)² + (dy·vy)² + (dz·vz)² ≤ r²`), so on
+/// UK Biobank's 0.8 × 0.8 × 3 mm grid a 1 mm sphere is the centre and its four in-plane face
+/// neighbours: one voxel in-plane, none through-plane. Kernel voxels beyond the volume do not
+/// count, so the volume's edge does not erode the mask. `radius_mm` 0 (or below the smallest
+/// voxel dimension) leaves the mask as it is.
+///
+/// UK Biobank erodes its ventricle mask this way, by a 1 mm sphere, before measuring its CSF
+/// reference value (`bb_QSM_IDPs` l. 56-59, pipeline v1.5; rule `ukb.reference-erosion`).
+pub fn erode_sphere_mm(mask: &[u8], grid: &Grid, radius_mm: f64) -> Vec<u8> {
+    let (nx, ny, nz) = grid.dims;
+    let (vx, vy, vz) = grid.voxel_size;
+    let reach = |v: f64| if radius_mm > 0.0 && v > 0.0 { (radius_mm / v).floor() as i64 } else { 0 };
+    let (rx, ry, rz) = (reach(vx), reach(vy), reach(vz));
+    let r2 = radius_mm * radius_mm;
+    let mut kernel = Vec::new();
+    for dz in -rz..=rz {
+        for dy in -ry..=ry {
+            for dx in -rx..=rx {
+                let d2 = (dx as f64 * vx).powi(2) + (dy as f64 * vy).powi(2) + (dz as f64 * vz).powi(2);
+                if (dx, dy, dz) != (0, 0, 0) && d2 <= r2 {
+                    kernel.push((dx, dy, dz));
+                }
+            }
+        }
+    }
+    if kernel.is_empty() {
+        return mask.to_vec();
+    }
+    let (sx, sy, sz) = (nx as i64, ny as i64, nz as i64);
+    let mut out = mask.to_vec();
+    for z in 0..sz {
+        for y in 0..sy {
+            for x in 0..sx {
+                let idx = (x + y * sx + z * sx * sy) as usize;
+                if mask[idx] == 0 {
+                    continue;
+                }
+                let outside = kernel.iter().any(|&(dx, dy, dz)| {
+                    let (a, b, c) = (x + dx, y + dy, z + dz);
+                    a >= 0 && a < sx && b >= 0 && b < sy && c >= 0 && c < sz
+                        && mask[(a + b * sx + c * sx * sy) as usize] == 0
+                });
+                if outside {
+                    out[idx] = 0;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Dilate a binary mask by expanding into neighboring voxels (6-connectivity).
@@ -330,6 +385,28 @@ pub fn fill_holes(mask: &[u8], grid: &Grid, max_hole_size: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// A 1 mm sphere on UK Biobank's 0.8 × 0.8 × 3 mm grid erodes one voxel in-plane and none
+    /// through-plane; 0 mm changes nothing; the volume's edge does not erode.
+    #[test]
+    fn a_one_mm_sphere_erodes_one_voxel_in_plane_on_ukb_voxels() {
+        let grid = Grid { dims: (7, 7, 3), voxel_size: (0.8, 0.8, 3.0) };
+        let idx = |x: usize, y: usize, z: usize| x + 7 * y + 49 * z;
+        let mut mask = vec![0u8; 147];
+        for z in 0..3 { for y in 1..6 { for x in 1..6 { mask[idx(x, y, z)] = 1; } } }
+        let e = erode_sphere_mm(&mask, &grid, 1.0);
+        for z in 0..3 {
+            for y in 0..7 {
+                for x in 0..7 {
+                    let want = u8::from((2..5).contains(&x) && (2..5).contains(&y));
+                    assert_eq!(e[idx(x, y, z)], want, "({x}, {y}, {z})");
+                }
+            }
+        }
+        assert_eq!(erode_sphere_mm(&mask, &grid, 0.0), mask);
+        let iso = Grid { dims: (3, 3, 3), voxel_size: (1.0, 1.0, 1.0) };
+        assert_eq!(erode_sphere_mm(&[1; 27], &iso, 1.0), vec![1; 27], "the edge does not erode");
+    }
+
     use super::*;
 
     fn grid(nx: usize, ny: usize, nz: usize) -> Grid {

@@ -657,6 +657,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("inversion.qsmart.frangi_c_mode", "How QSMART's Frangi c is set: absolute or relative (FrangiC::id); only with QSMART"),
     ("reference", "QSM referencing (QsmReference::id): mean, none or region (a value the host measures on a region and subtracts)"),
     ("reference.region", "The region a region reference is measured on (ReferenceRegion::id): lateral-ventricles or other; only with a region reference"),
+    ("reference.erosion_mm", "The radius, mm, of the sphere a region reference's region is eroded by before its statistic, 0 = none (QsmPipelineConfig::reference_erosion_mm); only with a region reference"),
     ("reference.statistic", "The statistic a region reference subtracts (RegionStatistic::id): mean, median or mixture-csf; only with a region reference"),
     ("qsm_per_echo", "A QSM per echo, and their mean, instead of one QSM from the echo-combined field (QsmPipelineConfig::qsm_per_echo, bool)"),
     ("tukey_window", "Taper ratio of the χ-separation toolbox's k-space Tukey window on the complex echoes, 0 = none (QsmPipelineConfig::tukey_window)"),
@@ -853,6 +854,7 @@ pub fn current(input: &RuleInput, facts: &ScanFacts, setting: &str) -> Option<Ve
         "tukey_window" => one(Current::Number(c.tukey_window)),
         "reference" => one(Current::Choice(c.reference.id())),
         "reference.region" => gated(c.reference == super::config::QsmReference::Region, Current::Choice(c.reference_region.id())),
+        "reference.erosion_mm" => gated(c.reference == super::config::QsmReference::Region, Current::Number(c.reference_erosion_mm)),
         "reference.statistic" => gated(c.reference == super::config::QsmReference::Region, Current::Choice(c.reference_statistic.id())),
         "masking.source" => one(Current::Choice(c.masking.source.id())),
         "masking.supplied_threshold" => gated(c.masking.source == super::config::MaskSource::Supplied,
@@ -1118,6 +1120,8 @@ const UKB_V15_FIELD_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/to_
     (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f)";
 const UKB_V15_IDP_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/bb_QSM_IDPs l. 16-59, 74-88 \
     (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f)";
+const UKB_V15_EROSION_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/bb_QSM_IDPs l. 56-59 (fslmaths -kernel sphere 1 -ero) \
+    (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); QSM.rs utils::erode_sphere_mm";
 const UKB_V15_MIXTURE_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/Mix_Mod_IDPs_CSF.py l. 20-48, bb_QSM_IDPs l. 74-88 \
     (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); QSM.rs utils::mixture_csf";
 const UKB: Condition = method("bg_removal.ukb_mask_trim", &[Bool(true)]);
@@ -2037,7 +2041,7 @@ pub static RULES: &[Rule] = &[
     // (`ukb.phase-scaling`), converts to ppm with the nominal field strength
     // (`ukb.field-strength-nominal`), and references its released map to the Gaussian mean of a
     // mixture model of χ in the lateral ventricles (`ukb.reference-csf`,
-    // `ukb.reference-ventricles`, `ukb.reference-mixture-csf`). Those are host-side steps
+    // `ukb.reference-ventricles`, `ukb.reference-erosion`, `ukb.reference-mixture-csf`). Those are host-side steps
     // (reference_pipelines.rs, UK Biobank); the config names them so the pipeline can.
     reference("ukb.coil-combination", &[UKB], "field_mapping.coil_combination", &[Choice("ukb")],
         "UK Biobank combines its receive channels with its own MCPC-3D-S, unwrapping the echoes' inner product with PRELUDE in its brain mask",
@@ -2066,6 +2070,10 @@ pub static RULES: &[Rule] = &[
         &[Choice("mixture-csf")],
         "UK Biobank's CSF value is the Gaussian mean of a three-component mixture model of the ventricles' susceptibility",
         UKB_V15_MIXTURE_SOURCE),
+    reference("ukb.reference-erosion", &[UKB, method("reference", &[Choice("region")])], "reference.erosion_mm",
+        &[Number(1.0)],
+        "UK Biobank erodes its ventricle mask by a 1 mm sphere before it measures the CSF value",
+        UKB_V15_EROSION_SOURCE),
     // UK Biobank's coil combination unwraps the HIP in a brain mask it is given and has no way
     // to make one (utils::ukb_coil_combination; UKBiobank_QSM.m l. 67-72), whoever chooses it.
     Rule {
@@ -3027,6 +3035,7 @@ mod tests {
             ("ukb.reference-csf", Case::new(ukb)),
             ("ukb.reference-ventricles", Case::new(|c| { ukb(c); c.cfg.reference = QsmReference::Region })),
             ("ukb.reference-mixture-csf", Case::new(|c| { ukb(c); c.cfg.reference = QsmReference::Region })),
+            ("ukb.reference-erosion", Case::new(|c| { ukb(c); c.cfg.reference = QsmReference::Region })),
             ("ukb-coil.mask-supplied", Case::new(|c| { c.cfg.field_mapping.coil_combination = CoilCombination::Ukb })),
             ("ukb.mask-hd-bet", Case::new(ukb)),
             ("ukb.mask-hd-bet-window", Case::new(|c| {

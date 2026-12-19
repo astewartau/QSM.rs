@@ -94,7 +94,8 @@
 //!     in its eroded ventricle mask (`bb_QSM_IDPs` l. 16-88;
 //!     [`mixture_csf`](crate::utils::mixture_csf)); the host measures it on the lateral ventricles
 //!     of its segmentation and subtracts it, as referencing to a region is the host's (rules
-//!     `ukb.reference-csf`, `ukb.reference-ventricles`, `ukb.reference-mixture-csf`;
+//!     `ukb.reference-csf`, `ukb.reference-ventricles`, `ukb.reference-erosion` (the region eroded
+//!     by a 1 mm sphere first, `bb_QSM_IDPs` l. 56-59), `ukb.reference-mixture-csf`;
 //!     [`QsmReference::Region`](super::config::QsmReference::Region)). Option: the ventricles'
 //!     median ([`RegionStatistic::Median`](super::config::RegionStatistic::Median)).
 //!   - *Phase scaling*: the fixed 12-bit range (`UKBiobank_QSM.m` l. 20, 39;
@@ -272,7 +273,7 @@ const DECOMPOSE_DIFFERENCES: &[Difference] = &[Difference {
 const UKB_DIFFERENCES: &[Difference] = &[
     STI_VSHARP_MASK,
     Difference {
-        what: "The CSF reference value is measured in the lateral ventricles of the host's segmentation, on the susceptibility map's own grid, without UK Biobank's 1 mm erosion.",
+        what: "The CSF reference value is measured in the lateral ventricles of the host's segmentation, on the susceptibility map's own grid.",
         why: "UK Biobank measures it in a ventricle mask that its T2 FLAIR lesion step makes in T1 space and does not release, so a scan without a usable FLAIR scan would get no reference value.",
     },
 ];
