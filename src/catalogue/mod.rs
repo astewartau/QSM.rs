@@ -156,8 +156,12 @@ pub enum Need {
     /// [`echo_spacing_problem`](crate::fieldmap::echo_spacing_problem)).
     EvenEchoSpacing,
     /// B0 along the slice axis: an oblique acquisition is resampled to axial first, because the
-    /// method takes no B0 direction (a network trained on axial data). The same as
-    /// [`OrientationSupport::AxialOnly`](crate::pipeline::OrientationSupport::AxialOnly).
+    /// method takes no B0 direction (a network trained on axial data), at its default settings.
+    /// The same as [`OrientationSupport::AxialOnly`](crate::pipeline::OrientationSupport::AxialOnly).
+    /// The networks whose runner aligns the grid itself by default
+    /// ([`OrientationSupport::B0Aligned`](crate::pipeline::OrientationSupport::B0Aligned)) do not
+    /// list it; a host that turns that off asks
+    /// [`InversionConfig::orientation_support`](crate::pipeline::InversionConfig::orientation_support).
     Axial,
     /// An R2′ map in Hz: R2* minus R2 from a multi-echo spin-echo scan, or one the user
     /// supplies, or one R2PRIMEnet predicts from R2*.

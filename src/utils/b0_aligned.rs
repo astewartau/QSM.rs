@@ -30,6 +30,13 @@
 //!
 //! The measured reason, and `Off`, are in [`B0AlignedResampling`].
 //!
+//! The pipeline reports these networks as
+//! [`OrientationSupport::B0Aligned`](crate::pipeline::OrientationSupport::B0Aligned) with `Rotate`
+//! ([`InversionConfig::orientation_support`](crate::pipeline::InversionConfig::orientation_support),
+//! [`iqfm_orientation_support`](crate::pipeline::iqfm_orientation_support)), so hosts hand them the
+//! scan's own grid rather than resampling the whole scan to axial; with `Off` they are
+//! [`AxialOnly`](crate::pipeline::OrientationSupport::AxialOnly).
+//!
 //! # What is done
 //!
 //! - **When:** only if B0 is at least [`B0_ALIGNED_MIN_TILT_DEG`] from the grid's third axis

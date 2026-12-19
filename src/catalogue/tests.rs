@@ -266,9 +266,9 @@ fn needs_and_skips_have_no_repeats() {
     }
 }
 
-/// `Need::Axial` is exactly the dispatched methods whose `orientation_support()` is
-/// `AxialOnly`, plus the networks outside those enums that take no B0 direction either (iQFM,
-/// iQSM's sibling; R2PRIMEnet, run on its own).
+/// `Need::Axial` is exactly the dispatched methods whose `orientation_support()` at default
+/// settings is `AxialOnly`, plus R2PRIMEnet, a network outside those enums that takes no B0
+/// direction (run on its own). iQFM follows [`iqfm_orientation_support`](crate::pipeline::iqfm_orientation_support).
 #[test]
 fn axial_need_matches_orientation_support() {
     let axial = |stage, id| find(stage, id).unwrap().needs.contains(&Need::Axial);
@@ -276,7 +276,8 @@ fn axial_need_matches_orientation_support() {
         assert_eq!(axial(Stage::BackgroundRemoval, a.id()), a.orientation_support().requires_axial(), "{}", a.id());
     }
     for a in inversion_variants() {
-        assert_eq!(axial(Stage::Inversion, a.id()), a.orientation_support().requires_axial(), "{}", a.id());
+        let default = crate::pipeline::InversionConfig { algorithm: a, ..Default::default() };
+        assert_eq!(axial(Stage::Inversion, a.id()), default.orientation_support().requires_axial(), "{}", a.id());
     }
     for a in separation_variants() {
         assert_eq!(axial(Stage::Separation, a.id()), a.orientation_support().requires_axial(), "{}", a.id());
@@ -285,7 +286,9 @@ fn axial_need_matches_orientation_support() {
         .filter(|m| !matches!(m.stage, Stage::BackgroundRemoval | Stage::Inversion | Stage::Separation)
             || (m.stage, m.id) == (Stage::BackgroundRemoval, "iqfm"))
         .map(|m| m.id).collect();
-    assert_eq!(outside, ["iqfm", "r2primenet"]);
+    assert_eq!(outside, ["r2primenet"]);
+    let iqfm = crate::pipeline::iqfm_orientation_support(Default::default());
+    assert_eq!(axial(Stage::BackgroundRemoval, "iqfm"), iqfm.requires_axial());
 }
 
 /// An inversion's `skips` are the stages its [`InversionInput`](crate::pipeline::InversionInput)
