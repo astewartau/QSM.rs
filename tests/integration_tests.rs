@@ -311,6 +311,145 @@ fn test_bgremove_pdf() {
     assert!(res.correlation > 0.6, "PDF correlation too low: {}", res.correlation);
 }
 
+/// The simulated head on a grid rotated `deg` about the x axis, so B0 (z in the phantom's frame)
+/// is oblique to the voxel grid: B0 is (0, sin θ, cos θ) in the new voxel coordinates. The field
+/// was simulated in the phantom's own frame, so it favours neither of PDF's kernels; the total
+/// field, noise map and true local field and χ are resampled trilinearly, the mask by nearest
+/// neighbour, onto a grid of the same voxel size large enough to hold the rotated volume.
+struct TiltedHead {
+    grid: Grid,
+    /// The tilted grid's voxel-to-world affine, and the phantom's
+    affine: [f64; 16],
+    src: [f64; 16],
+    b0_dir: (f64, f64, f64),
+    field: Vec<f64>,
+    n_std: Vec<f64>,
+    mask: Vec<u8>,
+    local: Vec<f64>,
+    chi: Vec<f64>,
+}
+
+fn tilted_head(data: &TestData, n_std: &[f64], deg: f64) -> TiltedHead {
+    use qsm_core::geometry::{b0_direction_from_affine, resample_mask_onto, resample_onto};
+    let (nx, ny, nz) = data.dims;
+    let (vx, vy, vz) = data.voxel_size;
+    let src = [vx, 0.0, 0.0, 0.0, 0.0, vy, 0.0, 0.0, 0.0, 0.0, vz, 0.0, 0.0, 0.0, 0.0, 1.0];
+    if deg == 0.0 {
+        return TiltedHead {
+            grid: Grid::new(nx, ny, nz, vx, vy, vz),
+            affine: src,
+            src,
+            b0_dir: data.b0_dir,
+            field: data.fieldmap.clone(),
+            n_std: n_std.to_vec(),
+            mask: data.mask.clone(),
+            local: data.fieldmap_local.clone(),
+            chi: data.chi.clone(),
+        };
+    }
+    let (s, c) = deg.to_radians().sin_cos();
+    let (ey, ez) = (ny as f64 * vy, nz as f64 * vz);
+    let dims = (
+        nx,
+        ((ey * c + ez * s) / vy).ceil() as usize,
+        ((ey * s + ez * c) / vz).ceil() as usize,
+    );
+    // dst voxel -> world: R · diag(vs) · v + t, with the centres of the two grids at one point
+    let rot = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]];
+    let vs = [vx, vy, vz];
+    let centre_src = [(nx - 1) as f64 / 2.0 * vx, (ny - 1) as f64 / 2.0 * vy, (nz - 1) as f64 / 2.0 * vz];
+    let centre_dst = [(dims.0 - 1) as f64 / 2.0, (dims.1 - 1) as f64 / 2.0, (dims.2 - 1) as f64 / 2.0];
+    let mut dst = [0.0; 16];
+    dst[15] = 1.0;
+    for r in 0..3 {
+        for k in 0..3 {
+            dst[4 * r + k] = rot[r][k] * vs[k];
+        }
+        dst[4 * r + 3] = centre_src[r] - (0..3).map(|k| dst[4 * r + k] * centre_dst[k]).sum::<f64>();
+    }
+    let map = |v: &[f64]| resample_onto(v, data.dims, &src, dims, &dst).expect("resample");
+    TiltedHead {
+        grid: Grid::new(dims.0, dims.1, dims.2, vx, vy, vz),
+        affine: dst,
+        src,
+        b0_dir: b0_direction_from_affine(&dst),
+        field: map(&data.fieldmap),
+        n_std: map(n_std),
+        mask: resample_mask_onto(&data.mask, data.dims, &src, dims, &dst).expect("resample"),
+        local: map(&data.fieldmap_local),
+        chi: map(&data.chi),
+    }
+}
+
+/// PDF's two dipole kernels for an oblique B0 (`PdfParams::space`), on the simulated head tilted
+/// 10° and 30° to B0, with 0° (where both run the k-space kernel) as the control, at three CG
+/// settings: `PDF.m`'s defaults (30 iterations, tol 0.1), 300 iterations at tol 0.1 (the
+/// `pdf.cg-iterations` suggestion) and 300 at tol 1e-5 (near converged). Each local field is
+/// scored against the tilted true local field and inverted with RTS, scored against the tilted
+/// true χ. Two controls give the floor the resampling sets: the true local field taken to the
+/// tilted grid and back, against the untouched truth; and RTS on the tilted true local field,
+/// against the tilted true χ.
+///
+/// This reports the numbers and does not yet assert which kernel is better (the default is an
+/// open decision; see `PdfParams::space`). It asserts that at 0° the two settings give the same
+/// local field, as they must.
+#[test]
+#[ignore]
+fn test_bgremove_pdf_oblique() {
+    use qsm_core::bgremove::DipoleKernelSpace;
+    use qsm_core::geometry::resample_onto;
+    println!("[INFO] Loading test data...");
+    let data = TestData::load().expect("Failed to load test data");
+    let n_std = pdf_noise_ppm(&data);
+    let cg: [(&str, usize, f64); 3] = [("cg30", 30, 0.1), ("cg300", 300, 0.1), ("cg300 tol1e-5", 300, 1e-5)];
+    for deg in [0.0, 10.0, 30.0] {
+        let head = tilted_head(&data, &n_std, deg);
+        let dims = head.grid.dims;
+        println!("[INFO] {deg}°: grid {dims:?}, B0 {:?}", head.b0_dir);
+
+        // Controls: what resampling alone costs.
+        let start = Instant::now();
+        let back = resample_onto(&head.local, dims, &head.affine, data.dims, &head.src).expect("resample");
+        let r = TestResult::new(&format!("Truth {deg:.0}deg local field there and back"), &back, &data.fieldmap_local, &data.mask, data.dims);
+        r.print_ci_metrics(start.elapsed());
+        let (chi, elapsed) = run_timed!("RTS on the true local field", inversion::rts(
+            &head.local, &head.mask, &head.grid, head.b0_dir, &RtsParams::default(), |_, _| {},
+        ));
+        let r = TestResult::new(&format!("Truth {deg:.0}deg local field RTS chi"), &chi, &head.chi, &head.mask, dims);
+        r.print_ci_metrics(elapsed);
+
+        for &(cg_name, n_cg, tol) in &cg {
+            // At 0° both settings run the k-space kernel: run both only once, to check that.
+            let kernels: &[DipoleKernelSpace] = if deg == 0.0 && n_cg != 30 {
+                &[DipoleKernelSpace::KSpace]
+            } else {
+                &[DipoleKernelSpace::KSpace, DipoleKernelSpace::ImageSpace]
+            };
+            let mut fields = Vec::new();
+            for &space in kernels {
+                let label = format!("PDF {} {cg_name} {deg:.0}deg", if deg == 0.0 { "both" } else { space.id() });
+                let params = PdfParams { space, n_cg, tol, ..PdfParams::default() };
+                let (local, elapsed) = run_timed!(label.clone(), bgremove::pdf(
+                    &head.field, &head.n_std, &head.mask, &head.grid, head.b0_dir, &params, |_, _| {},
+                ).expect("pdf"));
+                let field = TestResult::new(&format!("{label} local field"), &local, &head.local, &head.mask, dims);
+                if deg != 0.0 || space == DipoleKernelSpace::KSpace {
+                    field.print_ci_metrics(elapsed);
+                    let (chi, elapsed) = run_timed!("RTS", inversion::rts(
+                        &local, &head.mask, &head.grid, head.b0_dir, &RtsParams::default(), |_, _| {},
+                    ));
+                    let chi = TestResult::new(&format!("{label} RTS chi"), &chi, &head.chi, &head.mask, dims);
+                    chi.print_ci_metrics(elapsed);
+                }
+                fields.push(local);
+            }
+            if deg == 0.0 && fields.len() == 2 {
+                assert_eq!(fields[0], fields[1], "at 0° both kernel settings must run the k-space kernel");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn test_bgremove_ismv() {
