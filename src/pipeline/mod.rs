@@ -57,6 +57,7 @@ pub use phase_utils::{
     scale_phase_to_pi, scale_phases_to_pi, scale_phases_from_range, PHASE_RADIANS_TOL, hz_to_ppm, rads_to_ppm, ppm_to_hz, ppm_to_rads, rss_combine,
 };
 pub use referencing::apply_reference;
+pub use crate::utils::mixture_csf::{mixture_csf, MixtureCsf};
 pub use masking::{apply_mask_ops, build_mask_section, resolve_masking_input, run_masking, section_magnitude};
 pub use motion::{run_motion_correction, MotionCorrectionConfig, MotionCorrectionResult};
 pub use field_mapping::run_field_mapping;
