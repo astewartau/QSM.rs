@@ -41,8 +41,10 @@
 //! Every step follows the reference line by line, sums included: numpy's `sum` is pairwise
 //! ([`np_sum`]), and the elementary functions are [`portable_math`](super::portable_math) and
 //! `libm`'s `tgamma` (CPython's `math.gamma` in the reference), so native and WASM agree to the
-//! bit. There is no parity test against the reference script's own output yet; `tests` checks
-//! the fit on data with a known Gaussian part, its units and its handling of zeros.
+//! bit. Against `Mix_Mod_IDPs_CSF.py` itself, run on three synthetic float64 ROIs (a peak with heavy
+//! tails, ppm-like values with zeros, a single Gaussian), the CSF value agrees to 1 ulp
+//! (`tests/mixture_csf_ukb_parity.rs`, measured 2026-12-19); `tests` also checks the fit on data with
+//! a known Gaussian part, its units and its handling of zeros.
 //!
 //! # Deviations
 //!
