@@ -25,6 +25,9 @@
 //!   `sunhongfu/xQSM` `inference.py` does not resample. This crate does not resample either; the
 //!   caller must supply an isotropic grid to match the MATLAB wrapper.
 //! - **Orientation:** axial (B0 along the third axis; `matlab/eval/run_demo.m:8`).
+//! - **B0 direction:** none; axial (above). The pipeline ([`InversionConfig::b0_aligned`](crate::pipeline::InversionConfig::b0_aligned)) runs xQSM on a grid rotated so
+//!   that B0 lies along its third axis when the scan's grid is tilted to B0 ([`run_on_network_grid`](crate::utils::run_on_network_grid); on by
+//!   default, a deviation from the original; measured in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)). `Off` keeps the scan's grid.
 //!
 //! # Agreement with the original
 //!

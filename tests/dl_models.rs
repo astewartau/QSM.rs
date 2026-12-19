@@ -607,10 +607,10 @@ fn test_dl_isotropic_phase_networks() {
     let ph: Vec<&[f64]> = th.phases.iter().map(|v| v.as_slice()).collect();
     let mg: Vec<&[f64]> = th.mags.iter().map(|v| v.as_slice()).collect();
     isotropic_check("iQFM", &th.local, &th.mask, |r| {
-        run_iqfm(&ph, &mg, &th.mask, &th.m, None, Default::default(), r).expect("iqfm")
+        run_iqfm(&ph, &mg, &th.mask, &th.m, None, Default::default(), r, Default::default()).expect("iqfm")
     });
     isotropic_check("iQSM", &th.chi, &th.mask, |r| {
-        run_iqsm(&ph, &mg, &th.mask, &th.m, QsmReference::None, None, Default::default(), r).expect("iqsm")
+        run_iqsm(&ph, &mg, &th.mask, &th.m, QsmReference::None, None, Default::default(), r, Default::default()).expect("iqsm")
     });
     isotropic_check("iQSM+", &th.chi, &th.mask, |r| {
         run_iqsm_plus(&ph, &mg, &th.mask, &th.m, QsmReference::None, None, r).expect("iqsm+")
@@ -629,7 +629,7 @@ fn test_dl_isotropic_total_field_networks() {
         run_bg_removal(&th.total, &th.mask, &th.m, &config, None, &mut |_, _| {}).expect("bfrnet").local_field_ppm
     });
     isotropic_check("NeXtQSM", &th.chi, &th.mask, |r| {
-        run_nextqsm(&th.total, &th.mask, &th.m, None, r, &mut |_, _| {}).expect("nextqsm")
+        run_nextqsm(&th.total, &th.mask, &th.m, None, r, Default::default(), &mut |_, _| {}).expect("nextqsm")
     });
 }
 
@@ -646,4 +646,204 @@ fn test_dl_isotropic_local_field_networks() {
             run_dipole_inversion(&th.local, &th.mask, &th.m, &config, None, &mut |_, _| {}).expect(name)
         });
     }
+}
+
+/// The tilts of the B0-aligned phantom tests (degrees); 0 is the control.
+const B0_TILTS_DEG: [f64; 5] = [0.0, 5.0, 10.0, 20.0, 30.0];
+
+/// The phantom resampled onto a grid rotated by `deg` about its first axis, around the volume's
+/// centre: the geometry the B0-aligned resampling ([`qsm_core::utils::B0AlignedResampling`]) is
+/// for. The fields were simulated with B0 along the original third axis, so on the rotated grid
+/// B0 is `(0, sin θ, cos θ)` in voxel axes, which goes in the metadata. Phase and magnitude are
+/// resampled as the complex signal, the maps trilinearly, and the mask linearly and kept above
+/// 0.5. Same dimensions and voxel size; what leaves the field of view is dropped.
+struct Tilted {
+    m: qsm_core::pipeline::ScanMetadata,
+    phases: Vec<Vec<f64>>,
+    mags: Vec<Vec<f64>>,
+    mask: Vec<u8>,
+    total: Vec<f64>,
+    local: Vec<f64>,
+    chi: Vec<f64>,
+}
+
+impl Tilted {
+    fn of(data: &TestData, deg: f64) -> Self {
+        use qsm_core::geometry::{resample_complex_onto, resample_onto};
+        let (s, c) = deg.to_radians().sin_cos();
+        let (nx, ny, nz) = data.dims;
+        let (vx, vy, vz) = data.voxel_size;
+        let centre = [(nx - 1) as f64 * vx / 2.0, (ny - 1) as f64 * vy / 2.0, (nz - 1) as f64 * vz / 2.0];
+        let src = [vx, 0.0, 0.0, 0.0, 0.0, vy, 0.0, 0.0, 0.0, 0.0, vz, 0.0, 0.0, 0.0, 0.0, 1.0];
+        // World position of a rotated-grid voxel: centre + R·(V·i − centre), R about the first axis.
+        let r = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]];
+        let v = [vx, vy, vz];
+        let mut dst = [0.0; 16];
+        for i in 0..3 {
+            for j in 0..3 {
+                dst[4 * i + j] = r[i][j] * v[j];
+            }
+            dst[4 * i + 3] = centre[i] - (0..3).map(|j| r[i][j] * centre[j]).sum::<f64>();
+        }
+        dst[15] = 1.0;
+        let d = data.dims;
+        let map = |x: &[f64]| resample_onto(x, d, &src, d, &dst).expect("resample");
+        let (mut phases, mut mags) = (Vec::new(), Vec::new());
+        for (ph, mg) in data.phase_echoes.iter().zip(&data.mag_echoes) {
+            let (mg, ph) = resample_complex_onto(mg, ph, d, &src, d, &dst).expect("resample");
+            phases.push(ph);
+            mags.push(mg);
+        }
+        let m: Vec<f64> = data.mask.iter().map(|&v| f64::from(v)).collect();
+        Tilted {
+            m: qsm_core::pipeline::ScanMetadata {
+                dims: d,
+                voxel_size: data.voxel_size,
+                echo_times: data.echo_times.clone(),
+                field_strength: data.field_strength,
+                // Bᵀ·z: world z in the rotated grid's axes.
+                b0_direction: (0.0, s, c),
+                slice_geometry: None,
+                affine: None,
+            },
+            phases,
+            mags,
+            mask: map(&m).iter().map(|&v| u8::from(v > 0.5)).collect(),
+            total: map(&data.fieldmap),
+            local: map(&data.fieldmap_local),
+            chi: map(&data.chi),
+        }
+    }
+}
+
+/// Which truth a network's output is scored against.
+#[derive(Clone, Copy)]
+enum Truth {
+    Local,
+    Chi,
+}
+
+/// Run `net` on the phantom tilted by each of [`B0_TILTS_DEG`], on the scan's grid (`Off`) and
+/// with the B0-aligned resampling, and print NRMSE, correlation and XSIM against the tilted truth.
+/// At 0° the two are the same run, and below the minimum tilt they must be equal. Require the
+/// resampling to lower the NRMSE at 30°.
+fn b0_aligned_check(
+    name: &str,
+    truth: Truth,
+    net: impl Fn(&Tilted, qsm_core::utils::B0AlignedResampling) -> Vec<f64>,
+) {
+    use qsm_core::utils::B0AlignedResampling as R;
+    let data = TestData::load().expect("test data");
+    let mut last = (0.0, 0.0);
+    for deg in B0_TILTS_DEG {
+        let t = Instant::now();
+        let ph = Tilted::of(&data, deg);
+        let truth = match truth {
+            Truth::Local => &ph.local,
+            Truth::Chi => &ph.chi,
+        };
+        let score = |v: &[f64], which: &str| {
+            assert!(v.iter().all(|x| x.is_finite()), "{name} ({which}, {deg}°) produced non-finite values");
+            (
+                common::nrmse(v, truth, &ph.mask),
+                common::correlation(v, truth, &ph.mask),
+                common::xsim(v, truth, &ph.mask, ph.m.dims),
+            )
+        };
+        let rot = net(&ph, R::Rotate);
+        let (e1, c1, x1) = score(&rot, "rotate");
+        let (e0, c0, x0) = if deg == 0.0 {
+            (e1, c1, x1)
+        } else {
+            let off = net(&ph, R::Off);
+            if deg < qsm_core::utils::B0_ALIGNED_MIN_TILT_DEG {
+                assert!(off == rot, "{name}: below the minimum tilt the output must be the scan grid's, bit for bit");
+            }
+            score(&off, "off")
+        };
+        println!(
+            "B0ALIGNED: {name} at {deg:.0}°: NRMSE {:.2} % -> {:.2} %, correlation {c0:.3} -> {c1:.3}, XSIM {x0:.3} -> {x1:.3} ({:.0} s)",
+            100.0 * e0, 100.0 * e1, t.elapsed().as_secs_f64(),
+        );
+        last = (e0, e1);
+    }
+    let (e0, e1) = last;
+    assert!(e1 < e0, "{name}: the B0-aligned grid did not lower the NRMSE at 30° ({e0:.4} -> {e1:.4})");
+}
+
+/// A local-field inversion through `run_dipole_inversion` on the tilted phantom.
+fn b0_aligned_inversion(name: &str, algorithm: qsm_core::pipeline::InversionAlgorithm) {
+    use qsm_core::pipeline::{run_dipole_inversion, InversionConfig};
+    b0_aligned_check(name, Truth::Chi, |ph, r| {
+        let config = InversionConfig { algorithm, b0_aligned: r, ..Default::default() };
+        run_dipole_inversion(&ph.local, &ph.mask, &ph.m, &config, None, &mut |_, _| {}).expect(name)
+    });
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_iqfm() {
+    b0_aligned_check("iQFM", Truth::Local, |ph, r| {
+        let ph_: Vec<&[f64]> = ph.phases.iter().map(|v| v.as_slice()).collect();
+        let mg: Vec<&[f64]> = ph.mags.iter().map(|v| v.as_slice()).collect();
+        qsm_core::pipeline::run_iqfm(&ph_, &mg, &ph.mask, &ph.m, None, Default::default(), Default::default(), r)
+            .expect("iqfm")
+    });
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_iqsm() {
+    use qsm_core::pipeline::{run_iqsm, QsmReference};
+    b0_aligned_check("iQSM", Truth::Chi, |ph, r| {
+        let ph_: Vec<&[f64]> = ph.phases.iter().map(|v| v.as_slice()).collect();
+        let mg: Vec<&[f64]> = ph.mags.iter().map(|v| v.as_slice()).collect();
+        run_iqsm(&ph_, &mg, &ph.mask, &ph.m, QsmReference::None, None, Default::default(), Default::default(), r)
+            .expect("iqsm")
+    });
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_nextqsm() {
+    b0_aligned_check("NeXtQSM", Truth::Chi, |ph, r| {
+        qsm_core::pipeline::run_nextqsm(&ph.total, &ph.mask, &ph.m, None, Default::default(), r, &mut |_, _| {})
+            .expect("nextqsm")
+    });
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_qsmnet() {
+    b0_aligned_inversion("QSMnet", qsm_core::pipeline::InversionAlgorithm::Qsmnet);
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_qsmnet_plus() {
+    b0_aligned_inversion("QSMnet+", qsm_core::pipeline::InversionAlgorithm::QsmnetPlus);
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_xqsm() {
+    b0_aligned_inversion("xQSM", qsm_core::pipeline::InversionAlgorithm::Xqsm);
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_qsmgan() {
+    b0_aligned_inversion("QSMGAN", qsm_core::pipeline::InversionAlgorithm::Qsmgan);
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_ir2qsm() {
+    b0_aligned_inversion("IR2QSM", qsm_core::pipeline::InversionAlgorithm::Ir2qsm);
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_modl_qsm() {
+    b0_aligned_inversion("MoDL-QSM", qsm_core::pipeline::InversionAlgorithm::ModlQsm);
 }

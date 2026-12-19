@@ -24,6 +24,10 @@
 //!   42.57747892 MHz/T), i.e. the network sees ppm; `--tesla` takes only 3 or 7.
 //! - **Resampling:** none in the authors' code; the dipole kernel is built for the input's voxel
 //!   size.
+//! - **B0 direction:** the data-consistency kernel takes it; the CNN proximal operator does not.
+//!   The pipeline does not run LPCNN on a B0-aligned grid, as it does the networks that take no B0
+//!   direction: on the QSM-CI phantom LPCNN's result barely changes with the tilt, and that step
+//!   makes it worse at every tilt measured (in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)).
 //!
 //! # Agreement with the original
 //!

@@ -36,6 +36,9 @@
 //! - **Orientation:** training inputs are axial; sagittal/coronal data "should be resliced to the
 //!   axial orientation".
 //! - **Resampling:** the authors' `code/test.py` and `util.data_predict` do not resample.
+//! - **B0 direction:** none; axial (above). The B0-aligned resampling of the other networks
+//!   ([`crate::utils::b0_aligned`]) is not applied: AutoQSM takes the whole field of view without a
+//!   mask, and that step resamples only the mask's region.
 //!
 //! # Agreement with the original
 //!

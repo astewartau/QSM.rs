@@ -115,6 +115,12 @@ fn invert(
     let grid = metadata.grid();
     let bdir = metadata.b0_direction;
     let n_voxels = grid.n_total();
+    use crate::utils::IsotropicResampling;
+    // A field-in network on the grid `isotropic` and `config.b0_aligned` call for.
+    type Network<'a> = dyn FnMut(&[f64], &[u8], &crate::Grid, (f64, f64, f64)) -> Result<Vec<f64>, PipelineError> + 'a;
+    let on_net_grid = |isotropic: IsotropicResampling, network: &mut Network| {
+        crate::utils::run_on_network_grid(field_ppm, mask, &grid, bdir, isotropic, config.b0_aligned, network)
+    };
 
     if field_ppm.len() != n_voxels {
         return Err(PipelineError::DimensionMismatch {
@@ -349,25 +355,32 @@ fn invert(
                 field_ppm, mask, magnitude, &grid, bdir, &params, progress,
             )
         }
-        InversionAlgorithm::Xqsm => run_xqsm(field_ppm, mask, &grid, config.tile, progress)?,
-        InversionAlgorithm::Qsmnet => crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, |f, m, g| {
+        // The networks that take no B0 direction run on a B0-aligned grid, and those trained on
+        // isotropic voxels on an isotropic one (`crate::utils::b0_aligned`, `isotropic`).
+        InversionAlgorithm::Xqsm => on_net_grid(IsotropicResampling::Off, &mut |f, m, g, _| {
+            run_xqsm(f, m, g, config.tile, progress)
+        })?,
+        InversionAlgorithm::Qsmnet => on_net_grid(config.isotropic, &mut |f, m, g, _| {
             run_qsmnet(f, m, g, "qsmnet", config.tile, progress)
         })?,
-        InversionAlgorithm::QsmnetPlus => run_qsmnet(field_ppm, mask, &grid, "qsmnet-plus", config.tile, progress)?,
+        InversionAlgorithm::QsmnetPlus => on_net_grid(IsotropicResampling::Off, &mut |f, m, g, _| {
+            run_qsmnet(f, m, g, "qsmnet-plus", config.tile, progress)
+        })?,
         InversionAlgorithm::Qsmnetme => run_qsmnetme(field_ppm, mask, &grid, bdir, config.tile)?,
         InversionAlgorithm::Autoqsm => run_autoqsm(field_ppm, mask, &grid)?,
-        InversionAlgorithm::Qsmgan => {
-            crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, run_qsmgan)?
-        }
-        InversionAlgorithm::Ir2qsm => crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, |f, m, g| {
+        InversionAlgorithm::Qsmgan => on_net_grid(config.isotropic, &mut |f, m, g, _| run_qsmgan(f, m, g))?,
+        InversionAlgorithm::Ir2qsm => on_net_grid(config.isotropic, &mut |f, m, g, _| {
             run_ir2qsm(f, m, g, config.tile, progress)
         })?,
+        // LPCNN's kernel takes the B0 direction, and the B0-aligned grid measured worse for it.
         InversionAlgorithm::Lpcnn => run_lpcnn(field_ppm, mask, &grid, bdir, config.tile, progress)?,
-        InversionAlgorithm::ModlQsm => crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, |f, m, g| {
-            run_modl_qsm(f, m, g, bdir, config.tile, progress)
+        InversionAlgorithm::ModlQsm => on_net_grid(config.isotropic, &mut |f, m, g, b| {
+            run_modl_qsm(f, m, g, b, config.tile, progress)
         })?,
         // NeXtQSM is single-step (own BFR): `field_ppm` must be the total field.
-        InversionAlgorithm::Nextqsm => run_nextqsm(field_ppm, mask, metadata, config.tile, config.isotropic, progress)?,
+        InversionAlgorithm::Nextqsm => {
+            run_nextqsm(field_ppm, mask, metadata, config.tile, config.isotropic, config.b0_aligned, progress)?
+        }
         InversionAlgorithm::Tgv | InversionAlgorithm::Qsmart => {
             return Err(PipelineError::InvalidConfig(
                 format!("{:?} should use run_tgv or run_qsmart", config.algorithm),
@@ -524,16 +537,20 @@ fn run_xqsm(
 /// thoroughly as it does a classical inversion. See
 /// [`ScanMetadata::require_contiguous_slices`].
 ///
-/// `isotropic` runs it on an isotropic grid when the voxels are anisotropic
-/// ([`run_isotropic`](crate::utils::run_isotropic); default on, a deviation from the original,
-/// which runs on the scan's grid: see [`crate::inversion::nextqsm`](mod@crate::inversion::nextqsm)).
+/// `isotropic` runs it on an isotropic grid when the voxels are anisotropic, and `b0_aligned` on a
+/// grid rotated so that B0 lies along its third axis when the scan's grid is tilted to B0
+/// ([`run_on_network_grid`](crate::utils::run_on_network_grid); both default on, deviations from
+/// the original, which runs on the scan's grid: see
+/// [`crate::inversion::nextqsm`](mod@crate::inversion::nextqsm)).
 #[cfg(feature = "onnx")]
+#[allow(clippy::too_many_arguments)]
 pub fn run_nextqsm(
     total_field_ppm: &[f64],
     mask: &[u8],
     metadata: &ScanMetadata,
     tile: Option<(usize, usize)>,
     isotropic: crate::utils::IsotropicResampling,
+    b0_aligned: crate::utils::B0AlignedResampling,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<f64>, PipelineError> {
     // Checked here rather than only in `run_dipole_inversion`, because this is also a public
@@ -550,11 +567,11 @@ pub fn run_nextqsm(
             format!("nextqsm expects 2 weight files (BFR, VJP), got {}", files.len()),
         ));
     };
-    crate::utils::run_isotropic(total_field_ppm, mask, grid, isotropic, |f, m, g| match tile {
+    crate::utils::run_on_network_grid(total_field_ppm, mask, grid, bdir, isotropic, b0_aligned, |f, m, g, b| match tile {
         Some((core, halo)) => crate::inversion::nextqsm_tiled(
-            f, m, g, bdir, bf, vjp, &crate::inversion::TileConfig { core, halo }, progress,
+            f, m, g, b, bf, vjp, &crate::inversion::TileConfig { core, halo }, progress,
         ),
-        None => crate::inversion::nextqsm(f, m, g, bdir, bf, vjp),
+        None => crate::inversion::nextqsm(f, m, g, b, bf, vjp),
     })
     .map_err(|e| PipelineError::AlgorithmError(e.to_string()))
 }
@@ -567,6 +584,7 @@ pub fn run_nextqsm(
     _metadata: &ScanMetadata,
     _tile: Option<(usize, usize)>,
     _isotropic: crate::utils::IsotropicResampling,
+    _b0_aligned: crate::utils::B0AlignedResampling,
     _progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<f64>, PipelineError> {
     Err(PipelineError::InvalidConfig(
@@ -789,15 +807,16 @@ const IQSM_PHASE_SIGN: f64 = -1.0;
 #[cfg(feature = "onnx")]
 const IQSM_ERODED_RAD: i32 = 3;
 
-/// A wrapped-phase network (iQSM, iQSM+, iQFM) on an isotropic grid, the iQSM+ authors' way:
-/// each echo's phase resampled ([`IsotropicPlan::phase_to_iso`](crate::utils::IsotropicPlan::phase_to_iso)),
-/// reconstructed on its own by `echo(phase, mask, grid, te)`, taken back to the scan's grid, and
-/// the echoes combined there with `weighting` and the scan's magnitudes (`run_iqsm_plus` in
-/// `sunhongfu/iQSM_Plus` `inference.py` @1ff4c1f resamples per echo, `run.py:199` combines after).
+/// A wrapped-phase network (iQSM, iQSM+, iQFM) on an isotropic or B0-aligned grid, the iQSM+
+/// authors' way: each echo's phase resampled
+/// ([`NetworkGrid::phase_to_net`](crate::utils::NetworkGrid::phase_to_net)), reconstructed on its
+/// own by `echo(phase, mask, grid, te)`, taken back to the scan's grid, and the echoes combined
+/// there with `weighting` and the scan's magnitudes (`run_iqsm_plus` in `sunhongfu/iQSM_Plus`
+/// `inference.py` @1ff4c1f resamples per echo, `run.py:199` combines after).
 #[cfg(feature = "onnx")]
 #[allow(clippy::too_many_arguments)]
-fn phase_network_isotropic(
-    plan: &crate::utils::IsotropicPlan,
+fn phase_network_on_grid(
+    plan: &crate::utils::NetworkGrid,
     phases: &[&[f64]],
     magnitudes: &[&[f64]],
     mask: &[u8],
@@ -805,10 +824,10 @@ fn phase_network_isotropic(
     weighting: crate::inversion::IqsmEchoWeighting,
     mut echo: impl FnMut(&[f64], &[u8], &crate::Grid, f64) -> Result<Vec<f64>, crate::models::onnx::OnnxError>,
 ) -> Result<Vec<f64>, PipelineError> {
-    let iso_mask = plan.mask_to_iso(mask);
+    let net_mask = plan.mask_to_net(mask);
     crate::inversion::iqsm_echo_weighting::combine_echoes(phases, magnitudes, tes, mask.len(), weighting, |phase, te| {
-        let iso = echo(&plan.phase_to_iso(phase, mask), &iso_mask, plan.grid(), te)?;
-        Ok(plan.to_scan(&iso, mask))
+        let out = echo(&plan.phase_to_net(phase, mask), &net_mask, plan.grid(), te)?;
+        Ok(plan.to_scan(&out, &net_mask, mask))
     })
     .map_err(|e: crate::models::onnx::OnnxError| PipelineError::AlgorithmError(e.to_string()))
 }
@@ -826,7 +845,10 @@ fn phase_network_isotropic(
 /// `isotropic` runs each echo on an isotropic grid when the voxels are anisotropic, as the iQSM+
 /// authors do ([`IsotropicResampling`](crate::utils::IsotropicResampling); default on). A
 /// deviation from iQSM's Python, which runs on the scan's grid (its MATLAB demo resamples); see
-/// [`crate::inversion::iqsm`](mod@crate::inversion::iqsm).
+/// [`crate::inversion::iqsm`](mod@crate::inversion::iqsm). `b0_aligned` runs each echo on a grid
+/// rotated so that B0 lies along its third axis when the scan's grid is tilted to B0, since iQSM
+/// takes no B0 direction ([`B0AlignedResampling`](crate::utils::B0AlignedResampling); default on, a
+/// deviation from both of the authors' codes).
 #[cfg(feature = "onnx")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_iqsm(
@@ -838,6 +860,7 @@ pub fn run_iqsm(
     tile: Option<(usize, usize)>,
     echo_weighting: crate::inversion::IqsmEchoWeighting,
     isotropic: crate::utils::IsotropicResampling,
+    b0_aligned: crate::utils::B0AlignedResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     metadata.require_contiguous_slices()?;
     let grid = metadata.grid();
@@ -849,10 +872,10 @@ pub fn run_iqsm(
             tile.as_ref(), echo_weighting,
         )
     };
-    let chi = match crate::utils::IsotropicPlan::new(&grid, isotropic) {
+    let chi = match crate::utils::NetworkGrid::new(&grid, mask, metadata.b0_direction, isotropic, b0_aligned) {
         None => run(phases, magnitudes, mask, &grid, &metadata.echo_times)
             .map_err(|e| PipelineError::AlgorithmError(e.to_string()))?,
-        Some(plan) => phase_network_isotropic(
+        Some(plan) => phase_network_on_grid(
             &plan, phases, magnitudes, mask, &metadata.echo_times, echo_weighting,
             |p, m, g, te| run(&[p], &[], m, g, &[te]),
         )?,
@@ -865,6 +888,7 @@ pub fn run_iqsm(
     _phases: &[&[f64]], _magnitudes: &[&[f64]], _mask: &[u8],
     _metadata: &ScanMetadata, _reference: QsmReference, _tile: Option<(usize, usize)>,
     _echo_weighting: crate::inversion::IqsmEchoWeighting, _isotropic: crate::utils::IsotropicResampling,
+    _b0_aligned: crate::utils::B0AlignedResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     Err(PipelineError::InvalidConfig("iQSM requires building qsm-core with the 'onnx' feature".into()))
 }
@@ -899,8 +923,8 @@ pub fn run_iqsm_plus(
     let chi = match crate::utils::IsotropicPlan::new(&grid, isotropic) {
         None => run(phases, magnitudes, mask, &grid, &metadata.echo_times)
             .map_err(|e| PipelineError::AlgorithmError(e.to_string()))?,
-        Some(plan) => phase_network_isotropic(
-            &plan, phases, magnitudes, mask, &metadata.echo_times,
+        Some(plan) => phase_network_on_grid(
+            &crate::utils::NetworkGrid::Isotropic(plan), phases, magnitudes, mask, &metadata.echo_times,
             crate::inversion::IqsmEchoWeighting::MagnitudeSquaredTeSquared,
             |p, m, g, te| run(&[p], &[], m, g, &[te]),
         )?,
@@ -926,7 +950,10 @@ pub fn run_iqsm_plus(
 ///
 /// `isotropic` runs each echo on an isotropic grid when the voxels are anisotropic, as for
 /// [`run_iqsm`] (default on; a deviation from the original: see [`crate::inversion::iqfm`](mod@crate::inversion::iqfm)).
+/// `b0_aligned` runs each echo on a B0-aligned grid when the scan's grid is tilted to B0, as for
+/// [`run_iqsm`] (default on).
 #[cfg(feature = "onnx")]
+#[allow(clippy::too_many_arguments)]
 pub fn run_iqfm(
     phases: &[&[f64]],
     magnitudes: &[&[f64]],
@@ -935,6 +962,7 @@ pub fn run_iqfm(
     tile: Option<(usize, usize)>,
     echo_weighting: crate::inversion::IqsmEchoWeighting,
     isotropic: crate::utils::IsotropicResampling,
+    b0_aligned: crate::utils::B0AlignedResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     metadata.require_contiguous_slices()?;
     let grid = metadata.grid();
@@ -946,10 +974,10 @@ pub fn run_iqfm(
             tile.as_ref(), echo_weighting,
         )
     };
-    match crate::utils::IsotropicPlan::new(&grid, isotropic) {
+    match crate::utils::NetworkGrid::new(&grid, mask, metadata.b0_direction, isotropic, b0_aligned) {
         None => run(phases, magnitudes, mask, &grid, &metadata.echo_times)
             .map_err(|e| PipelineError::AlgorithmError(e.to_string())),
-        Some(plan) => phase_network_isotropic(
+        Some(plan) => phase_network_on_grid(
             &plan, phases, magnitudes, mask, &metadata.echo_times, echo_weighting,
             |p, m, g, te| run(&[p], &[], m, g, &[te]),
         ),
@@ -960,7 +988,7 @@ pub fn run_iqfm(
 pub fn run_iqfm(
     _phases: &[&[f64]], _magnitudes: &[&[f64]], _mask: &[u8], _metadata: &ScanMetadata,
     _tile: Option<(usize, usize)>, _echo_weighting: crate::inversion::IqsmEchoWeighting,
-    _isotropic: crate::utils::IsotropicResampling,
+    _isotropic: crate::utils::IsotropicResampling, _b0_aligned: crate::utils::B0AlignedResampling,
 ) -> Result<Vec<f64>, PipelineError> {
     Err(PipelineError::InvalidConfig("iQFM requires building qsm-core with the 'onnx' feature".into()))
 }
@@ -1079,7 +1107,7 @@ mod tests {
         let (nx, ny, nz) = (8, 8, 8);
         let n = nx * ny * nz;
         let err = run_nextqsm(
-            &vec![0.01; n], &vec![1u8; n], &gapped_meta(nx, ny, nz), None, Default::default(), &mut |_, _| {},
+            &vec![0.01; n], &vec![1u8; n], &gapped_meta(nx, ny, nz), None, Default::default(), Default::default(), &mut |_, _| {},
         )
         .expect_err("a gapped volume must be refused");
         let PipelineError::InvalidInput(msg) = &err else { panic!("{err:?}") };

@@ -25,13 +25,17 @@
 //!   (e.g. Fourier zero-padding/truncation) *before* phase processing. This function does not
 //!   resample. The pipeline ([`InversionConfig::isotropic`](crate::pipeline::InversionConfig::isotropic),
 //!   on by default) runs QSMnet on an isotropic grid at the finest voxel size when the voxels are
-//!   anisotropic ([`run_isotropic`](crate::utils::run_isotropic)): the part of the authors' requirement the inversion stage can meet (the
+//!   anisotropic ([`run_on_network_grid`](crate::utils::run_on_network_grid)): the part of the authors' requirement the inversion stage can meet (the
 //!   phase processing before it stays on the scan's grid, and the grid is not changed to 1 mm).
 //! - **Units:** the V-SHARP tissue phase is converted to ppm as `phase / (ΣTE · B0 · γ)`
 //!   (`save_input_data_for_QSMnet.m:22`), i.e. the field in ppm this module takes.
 //! - **Output:** `Code/inference.py` crops but does not multiply by the mask; this crate does.
 //! - **Orientation:** inputs must match the orientation/polarity of the shipped `val_input.mat`
 //!   (`README.md:86`): axial, B0 along the third axis.
+//! - **B0 direction:** none; the network expects B0 along the third axis (above). The pipeline
+//!   ([`InversionConfig::b0_aligned`](crate::pipeline::InversionConfig::b0_aligned)) runs QSMnet and QSMnet+ on a grid rotated so that B0 lies along its third axis when
+//!   the scan's grid is tilted to B0 ([`run_on_network_grid`](crate::utils::run_on_network_grid); on by default; measured in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)): the part of
+//!   the authors' axial requirement the inversion stage can meet. `Off` keeps the scan's grid.
 //!
 //! # Activation and parity
 //!

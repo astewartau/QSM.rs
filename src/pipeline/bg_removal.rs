@@ -200,9 +200,12 @@ pub fn run_bg_removal_trimmed(
             )?
         }
         BgRemovalAlgorithm::Bfrnet => {
-            let local = crate::utils::run_isotropic(field_ppm, mask, &grid, config.isotropic, |f, m, g| {
-                run_bfrnet(f, m, g, config.tile, progress)
-            })?;
+            // Not on a B0-aligned grid: measured no gain for BFRnet (`crate::utils::b0_aligned`).
+            let local = crate::utils::run_on_network_grid(
+                field_ppm, mask, &grid, metadata.b0_direction, config.isotropic,
+                crate::utils::B0AlignedResampling::Off,
+                |f, m, g, _| run_bfrnet(f, m, g, config.tile, progress),
+            )?;
             (local, mask.to_vec())
         }
     };

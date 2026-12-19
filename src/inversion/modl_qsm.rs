@@ -37,7 +37,7 @@
 //! cropped, non-unit voxels are k-space interpolated to 1 mm before inference). The
 //! Rust glue therefore assumes 1 mm even-dimension input (the QSM-CI/dev grid). The pipeline
 //! ([`InversionConfig::isotropic`](crate::pipeline::InversionConfig::isotropic), on by default)
-//! resamples anisotropic voxels to an isotropic grid at the finest voxel size and back ([`run_isotropic`](crate::utils::run_isotropic)):
+//! resamples anisotropic voxels to an isotropic grid at the finest voxel size and back ([`run_on_network_grid`](crate::utils::run_on_network_grid)):
 //! linearly, not by k-space, and not to 1 mm, so it differs from `inter_data` on non-1 mm data. Weights are not bundled; the
 //! caller passes `modl-qsm.onnx`.
 //!
@@ -68,6 +68,14 @@
 //! paraphrase: `inter_data` zero-pads/truncates k-space to 1 mm before the net and back to the
 //! input voxel size afterwards, then masks. The README describes the input as the "tissue phase";
 //! `test/test_demo.py` feeds the shipped `phi` with voxel size `[1,1,1]` and B0 `[0,0,1]`.
+//!
+//! # B0 direction
+//!
+//! The data-consistency kernel takes it; the CNN prior, which also sees the field (channel 1), does
+//! not. The pipeline ([`InversionConfig::b0_aligned`](crate::pipeline::InversionConfig::b0_aligned)) runs MoDL-QSM on a grid rotated so that B0 lies along its third
+//! axis when the scan's grid is tilted to B0, with the kernel built for B0 along that axis
+//! ([`run_on_network_grid`](crate::utils::run_on_network_grid); on by default, a deviation from the original; measured in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)). `Off` keeps
+//! the scan's grid.
 //!
 //! # Agreement with the original
 //!

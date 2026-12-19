@@ -28,11 +28,17 @@
 //! - **Resampling:** none; the data-consistency dipole kernel uses the NIfTI voxel size
 //!   (`predict_all.py:60-61`). The pipeline runner ([`run_nextqsm`](crate::pipeline::run_nextqsm))
 //!   deviates by default: on anisotropic voxels it runs on an isotropic grid at the finest voxel
-//!   size and back ([`run_isotropic`](crate::utils::run_isotropic)), because the background-removal U-Net works in voxel units and was
+//!   size and back ([`run_on_network_grid`](crate::utils::run_on_network_grid)), because the background-removal U-Net works in voxel units and was
 //!   trained on 1 mm isotropic brains; measured in
 //!   [`IsotropicResampling`](crate::utils::IsotropicResampling). `Off` keeps the original's grid.
 //! - **Padding:** an odd axis gets one zero voxel in front, then each axis is padded equally on
 //!   both sides to a multiple of 64 (`tf_utils/misc.py` `add_padding`/`remove_padding`).
+//! - **B0 direction:** the data-consistency kernel takes it; the background-removal U-Net and the
+//!   regulariser, trained with B0 along the third axis, do not. The pipeline runner
+//!   ([`run_nextqsm`](crate::pipeline::run_nextqsm)) runs NeXtQSM on a grid rotated so that B0 lies
+//!   along its third axis when the scan's grid is tilted to B0, with the kernel built for B0 along
+//!   that axis ([`run_on_network_grid`](crate::utils::run_on_network_grid); on by default, a deviation from the original; measured in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)).
+//!   `Off` keeps the scan's grid.
 //!
 //! # Parity
 //!
