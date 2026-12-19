@@ -17,22 +17,22 @@
 //! | QSMnet, QSMnet+ | none; inputs must be axial, B0 along the third axis | `qsmnet.rs` (`README.md:86`) | yes |
 //! | xQSM | none; axial | `xqsm.rs` (`matlab/eval/run_demo.m:8`) | yes |
 //! | QSMGAN | none | `qsmgan.rs`: the field is the only input | yes |
-//! | BFRnet | none | `bfrnet.rs`: "the network never sees TE/B0/B0-direction" | yes |
+//! | BFRnet | none | `bfrnet.rs`: "the network never sees TE/B0/B0-direction" | no: measured no gain (below) |
 //! | NeXtQSM | the data-consistency kernel takes it; the background-removal U-Net and the regulariser do not | `nextqsm.rs` (`dipole_kernel_shifted`) | yes |
 //! | MoDL-QSM | the data-consistency kernel takes it; the CNN prior, which also sees the field, does not | `modl_qsm.rs` (`modl_dipole_kernel`) | yes |
-//! | LPCNN | the data-consistency kernel takes it; the CNN proximal operator does not | `lpcnn.rs` (`lpcnn_dipole_kernel`) | yes |
+//! | LPCNN | the data-consistency kernel takes it; the CNN proximal operator does not | `lpcnn.rs` (`lpcnn_dipole_kernel`) | no: measured worse at every tilt (below) |
 //! | AutoQSM | none; axial | `autoqsm.rs` | no: it takes the whole field of view without a mask, and this step resamples only the mask's region |
 //! | iQSM+ | yes, a network input (`z_prjs`) | `iqsm_plus.rs` | no |
 //! | QSMnetME | yes: resamples into its own training frame | `qsmnetme.rs` (`chisep_frame::TrainingFrame`) | no |
 //!
-//! For NeXtQSM, MoDL-QSM and LPCNN, the network grid's B0 direction, `(0, 0, 1)`, goes to the
-//! kernel, so the kernel stays correct on the rotated grid.
+//! For NeXtQSM and MoDL-QSM, the network grid's B0 direction, `(0, 0, 1)`, goes to the kernel, so
+//! the kernel stays correct on the rotated grid.
 //!
 //! The measured reason, and `Off`, are in [`B0AlignedResampling`].
 //!
 //! # What is done
 //!
-//! - **When:** only if B0 is more than [`B0_ALIGNED_MIN_TILT_DEG`] from the grid's third axis
+//! - **When:** only if B0 is at least [`B0_ALIGNED_MIN_TILT_DEG`] from the grid's third axis
 //!   (either sign: the networks cannot tell B0 from −B0). Below that the network runs as before,
 //!   bit for bit, with #510's isotropic step if that applies.
 //! - **Grid:** the scan's physical axes rotated by the smallest rotation that takes B0 to the
@@ -49,7 +49,8 @@
 //!   network grid's mask (the networks set their output to 0 outside it, and the two masks' edges
 //!   do not line up on a rotated grid), and set to 0 outside the scan's mask.
 //!
-//! The two interpolations smooth the result a little, which is why there is a minimum tilt.
+//! The two interpolations smooth the result a little; at small tilts that costs more than the
+//! tilt does, which is why there is a minimum tilt ([`B0_ALIGNED_MIN_TILT_DEG`]).
 
 use crate::grid::Grid;
 use crate::utils::isotropic::{IsotropicPlan, IsotropicResampling};
@@ -58,14 +59,39 @@ use crate::utils::portable_math::{atan2, cos, sin};
 /// Whether a network that takes no B0 direction runs on a grid rotated so that B0 lies along its
 /// third axis ([`run_on_network_grid`]).
 ///
-/// The default rotates, for every network in the table in the [module docs](self).
+/// The default rotates, for the networks marked "yes" in the table in the [module docs](self),
+/// when the tilt is at least [`B0_ALIGNED_MIN_TILT_DEG`]: on the scan's grid their error grows
+/// with the tilt (at 30°, IR2QSM's NRMSE more than doubles and xQSM's and iQSM's XSIM fall to a
+/// third), while on the B0-aligned grid it stays near the untilted result.
 ///
-/// Measured on the QSM-CI simulated head (B0 along z), resampled onto grids rotated about the
-/// first axis, with B0 in the rotated grid's coordinates passed to the pipeline, against its truth
-/// resampled the same way (`tests/dl_models.rs`, `test_dl_b0_aligned_*`): NRMSE (normalised by the
-/// truth's range) and correlation, `Off` → `Rotate`. At 0° both are the same run.
+/// Measured on the QSM-CI simulated head (1 mm, B0 along z) resampled onto grids rotated about the
+/// first axis (cubic convolution for the maps, the complex signal for phase), with B0 in the
+/// rotated grid's axes in the metadata, against its truth resampled the same way
+/// (`tests/dl_models.rs`, `test_dl_b0_aligned_*`; CI run of 4525aff, with the minimum tilt at 1°
+/// so that every tilt was resampled). NRMSE (normalised by the truth's range) and XSIM, `Off` →
+/// `Rotate`; at 0° the two are the same run. Each network is scored against the truth of what it
+/// outputs (local field for iQFM, χ for the rest).
 ///
-/// (Numbers: filled in from CI.)
+/// | network | 0° | 5° | 10° | 20° | 30° |
+/// |---|---|---|---|---|---|
+/// | iQFM | 0.63 %, 0.512 | 0.60 → 0.59 %, 0.571 → 0.581 | 0.59 → 0.58 %, 0.568 → 0.577 | 0.60 → 0.58 %, 0.563 → 0.577 | 0.65 → 0.61 %, 0.556 → 0.578 |
+/// | iQSM | 0.78 %, 0.332 | 0.72 → 0.71 %, 0.354 → 0.363 | 0.73 → 0.71 %, 0.308 → 0.365 | 0.83 → 0.72 %, 0.205 → 0.363 | 0.96 → 0.72 %, 0.128 → 0.361 |
+/// | IR2QSM | 0.39 %, 0.719 | 0.37 → 0.39 %, 0.718 → 0.687 | 0.43 → 0.39 %, 0.631 → 0.688 | 0.64 → 0.39 %, 0.397 → 0.683 | 0.89 → 0.40 %, 0.226 → 0.669 |
+/// | xQSM | 0.47 %, 0.662 | 0.43 → 0.44 %, 0.663 → 0.652 | 0.51 → 0.44 %, 0.572 → 0.653 | 0.75 → 0.45 %, 0.359 → 0.645 | 0.99 → 0.47 %, 0.207 → 0.630 |
+/// | QSMnet | 0.46 %, 0.674 | 0.43 → 0.48 %, 0.687 → 0.623 | 0.47 → 0.48 %, 0.629 → 0.622 | 0.57 → 0.50 %, 0.488 → 0.609 | 0.68 → 0.51 %, 0.352 → 0.593 |
+/// | QSMnet+ | 0.51 %, 0.584 | 0.50 → 0.53 %, 0.565 → 0.540 | 0.52 → 0.53 %, 0.543 → 0.546 | 0.58 → 0.53 %, 0.460 → 0.547 | 0.68 → 0.54 %, 0.342 → 0.535 |
+/// | QSMGAN | 0.73 %, 0.266 | 0.70 → 0.72 %, 0.279 → 0.258 | 0.71 → 0.72 %, 0.268 → 0.259 | 0.74 → 0.72 %, 0.230 → 0.258 | 0.78 → 0.72 %, 0.181 → 0.255 |
+/// | MoDL-QSM | 0.55 %, 0.494 | 0.52 → 0.54 %, 0.517 → 0.483 | 0.52 → 0.54 %, 0.505 → 0.486 | 0.55 → 0.54 %, 0.457 → 0.483 | 0.60 → 0.55 %, 0.375 → 0.473 |
+/// | NeXtQSM | 0.66 %, 0.451 | 0.64 → 0.65 %, 0.451 → 0.440 | 0.65 → 0.65 %, 0.438 → 0.440 | 0.65 → 0.65 %, 0.425 → 0.439 | 0.68 → 0.66 %, 0.404 → 0.432 |
+///
+/// The tilted phantom is itself interpolated, which smooths both the input and the truth; that is
+/// why some networks score better at 5° than at 0° on the scan's grid. The comparison at each
+/// tilt is between the same input and truth.
+///
+/// Left out after measuring (same run): LPCNN, whose kernel already takes the B0 direction, is
+/// worse with the step at every tilt (NRMSE 0.41 % → 0.50 % at 5°, 0.43 % → 0.51 % at 30°, from the
+/// run with trilinear resampling); BFRnet changes little with the tilt (NRMSE 0.48 % at 0°, 0.55 %
+/// at 30°) and the step does not improve it (XSIM 0.791 → 0.779 at 30°).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum B0AlignedResampling {
     /// Run on a B0-aligned grid when B0 is tilted to the scan's grid by more than
@@ -78,7 +104,12 @@ pub enum B0AlignedResampling {
 
 /// The smallest tilt of B0 from the grid's third axis (degrees) for which
 /// [`B0AlignedResampling::Rotate`] resamples. Below it the network runs on the scan's grid.
-pub const B0_ALIGNED_MIN_TILT_DEG: f64 = 1.0;
+///
+/// Halfway between the two smallest tilts measured ([`B0AlignedResampling`]'s table): at 5° the
+/// step lowers XSIM for 7 of the 9 networks (all but iQSM and iQFM), by up to 0.06; at 10° it
+/// raises XSIM for 6 of them, by up to 0.08 (IR2QSM, xQSM), and lowers it for QSMnet, QSMGAN and
+/// MoDL-QSM by at most 0.02.
+pub const B0_ALIGNED_MIN_TILT_DEG: f64 = 7.5;
 
 /// The grid a network runs on, for one scan: #510's isotropic grid, or a B0-aligned grid (at the
 /// isotropic voxel size when both apply).
@@ -250,7 +281,7 @@ impl B0AlignedPlan {
         // The networks cannot tell B0 from −B0 (the dipole kernel is even in it).
         let s = if b0_dir.2 < 0.0 { -1.0 / norm } else { 1.0 / norm };
         let b = [b0_dir.0 * s, b0_dir.1 * s, b0_dir.2 * s];
-        if b[2] >= cos(B0_ALIGNED_MIN_TILT_DEG.to_radians()) {
+        if b[2] > cos(B0_ALIGNED_MIN_TILT_DEG.to_radians()) {
             return None;
         }
         let q = rotation_to_z(b);
@@ -470,12 +501,12 @@ mod tests {
         let r = B0AlignedResampling::Rotate;
         assert!(B0AlignedPlan::new(&g, &m, (0.0, 0.0, 1.0), None, r).is_none());
         assert!(B0AlignedPlan::new(&g, &m, (0.0, 0.0, -1.0), None, r).is_none());
-        assert!(B0AlignedPlan::new(&g, &m, tilted(0.5 * B0_ALIGNED_MIN_TILT_DEG), None, r).is_none());
+        assert!(B0AlignedPlan::new(&g, &m, tilted(B0_ALIGNED_MIN_TILT_DEG - 0.1), None, r).is_none());
         assert!(B0AlignedPlan::new(&g, &m, tilted(10.0), None, B0AlignedResampling::Off).is_none());
         assert!(B0AlignedPlan::new(&g, &[0; 216], tilted(10.0), None, r).is_none());
         let (x, y, z) = tilted(10.0);
         assert!(B0AlignedPlan::new(&g, &m, (-x, -y, -z), None, r).is_some());
-        assert!(B0AlignedPlan::new(&g, &m, tilted(2.0 * B0_ALIGNED_MIN_TILT_DEG), None, r).is_some());
+        assert!(B0AlignedPlan::new(&g, &m, tilted(B0_ALIGNED_MIN_TILT_DEG + 0.1), None, r).is_some());
     }
 
     /// The grid keeps the scan's voxel sizes (or takes the isotropic step's) and covers the mask

@@ -372,9 +372,8 @@ fn invert(
         InversionAlgorithm::Ir2qsm => on_net_grid(config.isotropic, &mut |f, m, g, _| {
             run_ir2qsm(f, m, g, config.tile, progress)
         })?,
-        InversionAlgorithm::Lpcnn => on_net_grid(IsotropicResampling::Off, &mut |f, m, g, b| {
-            run_lpcnn(f, m, g, b, config.tile, progress)
-        })?,
+        // LPCNN's kernel takes the B0 direction, and the B0-aligned grid measured worse for it.
+        InversionAlgorithm::Lpcnn => run_lpcnn(field_ppm, mask, &grid, bdir, config.tile, progress)?,
         InversionAlgorithm::ModlQsm => on_net_grid(config.isotropic, &mut |f, m, g, b| {
             run_modl_qsm(f, m, g, b, config.tile, progress)
         })?,

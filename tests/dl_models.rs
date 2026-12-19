@@ -725,7 +725,8 @@ enum Truth {
 
 /// Run `net` on the phantom tilted by each of [`B0_TILTS_DEG`], on the scan's grid (`Off`) and
 /// with the B0-aligned resampling, and print NRMSE, correlation and XSIM against the tilted truth.
-/// At 0° the two are the same run. Require the resampling to lower the NRMSE at 30°.
+/// At 0° the two are the same run, and below the minimum tilt they must be equal. Require the
+/// resampling to lower the NRMSE at 30°.
 fn b0_aligned_check(
     name: &str,
     truth: Truth,
@@ -751,7 +752,15 @@ fn b0_aligned_check(
         };
         let rot = net(&ph, R::Rotate);
         let (e1, c1, x1) = score(&rot, "rotate");
-        let (e0, c0, x0) = if deg == 0.0 { (e1, c1, x1) } else { score(&net(&ph, R::Off), "off") };
+        let (e0, c0, x0) = if deg == 0.0 {
+            (e1, c1, x1)
+        } else {
+            let off = net(&ph, R::Off);
+            if deg < qsm_core::utils::B0_ALIGNED_MIN_TILT_DEG {
+                assert!(off == rot, "{name}: below the minimum tilt the output must be the scan grid's, bit for bit");
+            }
+            score(&off, "off")
+        };
         println!(
             "B0ALIGNED: {name} at {deg:.0}°: NRMSE {:.2} % -> {:.2} %, correlation {c0:.3} -> {c1:.3}, XSIM {x0:.3} -> {x1:.3} ({:.0} s)",
             100.0 * e0, 100.0 * e1, t.elapsed().as_secs_f64(),
@@ -796,16 +805,6 @@ fn test_dl_b0_aligned_iqsm() {
 
 #[test]
 #[ignore]
-fn test_dl_b0_aligned_bfrnet() {
-    use qsm_core::pipeline::{run_bg_removal, BgRemovalAlgorithm, BgRemovalConfig};
-    b0_aligned_check("BFRnet", Truth::Local, |ph, r| {
-        let config = BgRemovalConfig { algorithm: BgRemovalAlgorithm::Bfrnet, b0_aligned: r, ..Default::default() };
-        run_bg_removal(&ph.total, &ph.mask, &ph.m, &config, None, &mut |_, _| {}).expect("bfrnet").local_field_ppm
-    });
-}
-
-#[test]
-#[ignore]
 fn test_dl_b0_aligned_nextqsm() {
     b0_aligned_check("NeXtQSM", Truth::Chi, |ph, r| {
         qsm_core::pipeline::run_nextqsm(&ph.total, &ph.mask, &ph.m, None, Default::default(), r, &mut |_, _| {})
@@ -841,12 +840,6 @@ fn test_dl_b0_aligned_qsmgan() {
 #[ignore]
 fn test_dl_b0_aligned_ir2qsm() {
     b0_aligned_inversion("IR2QSM", qsm_core::pipeline::InversionAlgorithm::Ir2qsm);
-}
-
-#[test]
-#[ignore]
-fn test_dl_b0_aligned_lpcnn() {
-    b0_aligned_inversion("LPCNN", qsm_core::pipeline::InversionAlgorithm::Lpcnn);
 }
 
 #[test]

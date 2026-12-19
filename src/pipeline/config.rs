@@ -768,12 +768,6 @@ pub struct BgRemovalConfig {
     /// deviation from the original, which runs on the scan's grid; see [`crate::bgremove::bfrnet`](mod@crate::bgremove::bfrnet).
     /// Ignored by the classical methods.
     pub isotropic: crate::utils::IsotropicResampling,
-    /// BFRnet on a grid rotated so that B0 lies along its third axis when the scan's grid is
-    /// tilted to B0, and back ([`run_on_network_grid`](crate::utils::run_on_network_grid)). On by
-    /// default: BFRnet takes no B0 direction and was trained with B0 along the third axis; a
-    /// deviation from the original, measured in
-    /// [`B0AlignedResampling`](crate::utils::B0AlignedResampling). Ignored by the classical methods.
-    pub b0_aligned: crate::utils::B0AlignedResampling,
 }
 
 impl Default for BgRemovalConfig {
@@ -795,7 +789,6 @@ impl Default for BgRemovalConfig {
             ukb_mask_trim: false,
             offset_order: 0,
             isotropic: Default::default(),
-            b0_aligned: Default::default(),
         }
     }
 }
@@ -854,13 +847,14 @@ pub struct InversionConfig {
     /// [`run_iqfm`](super::run_iqfm). Ignored by the other methods.
     pub isotropic: crate::utils::IsotropicResampling,
     /// The networks that take no B0 direction for their learned part (QSMnet, QSMnet+, xQSM,
-    /// QSMGAN, IR2QSM, LPCNN, MoDL-QSM, NeXtQSM) on a grid rotated so that B0 lies along its third
-    /// axis when the scan's grid is tilted to B0, and back
+    /// QSMGAN, IR2QSM, MoDL-QSM, NeXtQSM) on a grid rotated so that B0 lies along its third axis
+    /// when the scan's grid is tilted to B0 by at least
+    /// [`B0_ALIGNED_MIN_TILT_DEG`](crate::utils::B0_ALIGNED_MIN_TILT_DEG), and back
     /// ([`run_on_network_grid`](crate::utils::run_on_network_grid)). On by default: a deviation
     /// from those originals, which run on the scan's grid; the measured reason is in
     /// [`B0AlignedResampling`](crate::utils::B0AlignedResampling). iQSM and iQFM take theirs as an
     /// argument of [`run_iqsm`](super::run_iqsm) and [`run_iqfm`](super::run_iqfm). Ignored by the
-    /// other methods (AutoQSM, iQSM+ and QSMnetME among the networks: see
+    /// other methods (AutoQSM, iQSM+, QSMnetME and LPCNN among the networks: see
     /// [`crate::utils::b0_aligned`]).
     pub b0_aligned: crate::utils::B0AlignedResampling,
 }
