@@ -453,7 +453,7 @@ pub static REFERENCE_PIPELINES: &[ReferencePipeline] = &[
     ReferencePipeline {
         id: "uk-biobank",
         name: "UK Biobank",
-        toolbox: "UK Biobank QSM pipeline v1.5",
+        toolbox: "UK Biobank v1.5",
         // Not a difference but a gap: on UK Biobank's own geometry (256×288×48, 0.8×0.8×3 mm, B0
         // tilt 12–26°, 2 echoes) the local field after V-SHARP is 0.05–0.08 % NRMSE from STI
         // Suite's and χ 0.28–0.41 %, about 30–40× QSM-CI's limit on its near-isotropic scan
