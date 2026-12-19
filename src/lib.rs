@@ -180,6 +180,7 @@ pub mod fieldmap {
         bipolar_signature, BipolarSignature, BIPOLAR_SIGNATURE_RAD_PER_CM,
         echo_spacing_problem, FIT_PPM_COMPLEX_SPACING_TOLERANCE_S,
     };
+    pub use crate::utils::ukb_coil_combination::{ukb_coil_combine, ukb_mask, UKB_MASK_THRESHOLD};
     pub use crate::utils::fit_ppm_complex_te::{
         fit_ppm_complex_te, fit_ppm_complex_te_noise, fit_ppm_complex_any_spacing,
         fit_ppm_complex_noise_any_spacing, fit_ppm_complex_any_spacing_problem,

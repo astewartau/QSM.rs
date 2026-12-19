@@ -169,8 +169,9 @@ fn gaussian_kernel(sigma: f64, hsize: usize) -> Vec<f64> {
     h
 }
 
-/// `imgaussfilt3(V, sigma, 'FilterSize', hsize)`: separable, replicate padding, y then x then z
-fn imgaussfilt3(data: &[f64], dims: (usize, usize, usize), sigma: f64, hsize: usize) -> Vec<f64> {
+/// `imgaussfilt3(V, sigma, 'FilterSize', hsize)`: separable, replicate padding, y then x then z.
+/// Also UK Biobank's coil combination's smoothing ([`super::ukb_coil_combination`]).
+pub(crate) fn imgaussfilt3(data: &[f64], dims: (usize, usize, usize), sigma: f64, hsize: usize) -> Vec<f64> {
     let h = gaussian_kernel(sigma, hsize);
     let a = filter_axis(data, dims, &h, 1);
     let b = filter_axis(&a, dims, &h, 0);

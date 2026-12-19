@@ -34,6 +34,8 @@ pub fn scale_phase_to_pi(data: &mut [f64]) {
 ///    spans its full range, so the shared range is the scanner's; one scale and offset for every
 ///    echo keeps the phase differences between echoes, which per-echo ranges would not.
 ///
+/// Where the stored range is known, [`scale_phases_from_range`] maps it instead (UK Biobank).
+///
 /// A volume with no range (constant, or nothing finite) is left as it is (after the non-finite
 /// values are zeroed).
 pub fn scale_phases_to_pi<T: AsMut<[f64]>>(echoes: &mut [T]) {
@@ -75,6 +77,36 @@ pub fn scale_phases_to_pi<T: AsMut<[f64]>>(echoes: &mut [T]) {
             *v = (*v - min_val) * scale - PI;
         }
     }
+}
+
+/// Bring multi-echo phase stored in a known range `[lo, hi]` into radians, in place, with one
+/// conversion for every echo: `(v − mid)/half·π`, `mid = (lo + hi)/2`, `half = (hi − lo)/2`, so
+/// `lo` is −π and `hi` is +π. Non-finite values become 0.
+///
+/// The fixed-range alternative to [`scale_phases_to_pi`], whose third rule takes the range from
+/// the data's own minimum and maximum. UK Biobank scales its 12-bit phase this way,
+/// `((raw − 2048)/2048)·π` (`UKBiobank_QSM.m` l. 20, 39, UK Biobank pipeline v1.5): `lo = 0`,
+/// `hi = 4096` on the scanner's integers, which this computes with the same operations. The
+/// observed range of such phase is `[0, 4095]` at most, whose map to `[−π, π]` has a slope
+/// 4096/4095 (0.024 %) steeper. Phase stored with a rescale slope and intercept takes the range
+/// in the stored units: QSMxT's `dicom-convert` writes Siemens 12-bit phase with slope 2 and
+/// intercept −4096, so `lo = −4096`, `hi = 4096`.
+///
+/// # Errors
+/// If `lo` or `hi` is not finite or `hi` is not above `lo`.
+pub fn scale_phases_from_range<T: AsMut<[f64]>>(echoes: &mut [T], lo: f64, hi: f64) -> Result<(), crate::error::InputError> {
+    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+        return Err(crate::error::InputError(format!(
+            "scale_phases_from_range: the range must be finite with hi above lo, got [{lo}, {hi}]")));
+    }
+    let mid = (lo + hi) / 2.0;
+    let half = (hi - lo) / 2.0;
+    for echo in echoes.iter_mut() {
+        for v in echo.as_mut().iter_mut() {
+            *v = if v.is_finite() { ((*v - mid) / half) * PI } else { 0.0 };
+        }
+    }
+    Ok(())
 }
 
 /// How far outside `[-π, π]` (or `[0, 2π]`) phase may reach and still be taken as radians by
@@ -178,6 +210,29 @@ mod tests {
             for (got, v) in echoes[1].iter().zip([mid - 100.0, mid, mid + 100.0]) {
                 assert!((got - map(v)).abs() < 1e-12, "{lo}..{hi}: {got} vs {}", map(v));
             }
+        }
+    }
+
+    /// A fixed range is UK Biobank's `((raw − 2048)/2048)·π` exactly, the same for every echo
+    /// whatever values it holds; the stored-units range of QSMxT's conversion gives the same
+    /// angles; non-finite values become 0; a bad range is an error.
+    #[test]
+    fn scale_phases_from_range_is_ukb_fixed_12_bit_scaling() {
+        let raw = [0.0, 1.0, 2047.0, 2048.0, 3000.0, 4095.0];
+        let mut echoes = vec![raw.to_vec(), vec![2048.0, 2100.0, f64::NAN]];
+        scale_phases_from_range(&mut echoes, 0.0, 4096.0).unwrap();
+        for (got, r) in echoes[0].iter().zip(raw) {
+            assert_eq!(*got, ((r - 2048.0) / 2048.0) * PI);
+        }
+        assert_eq!(echoes[1], vec![0.0, ((2100.0 - 2048.0) / 2048.0) * PI, 0.0]);
+        let mut stored = vec![raw.iter().map(|r| 2.0 * r - 4096.0).collect::<Vec<f64>>()];
+        scale_phases_from_range(&mut stored, -4096.0, 4096.0).unwrap();
+        for (got, r) in stored[0].iter().zip(raw) {
+            assert!((got - ((r - 2048.0) / 2048.0) * PI).abs() < 1e-15);
+        }
+        for (lo, hi) in [(1.0, 1.0), (2.0, 1.0), (f64::NAN, 1.0), (0.0, f64::INFINITY)] {
+            let err = scale_phases_from_range(&mut [vec![0.0]], lo, hi).unwrap_err();
+            assert!(err.0.contains("hi above lo"), "{err:?}");
         }
     }
 
