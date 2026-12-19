@@ -269,12 +269,19 @@ const DECOMPOSE_DIFFERENCES: &[Difference] = &[Difference {
 /// and the CSF reference's region. UK Biobank measures the CSF value in `T2_FLAIR/lesions/
 /// T1_unbiased_ventmask`, which its BIANCA step makes from the T1 only when the T2 FLAIR is
 /// usable, in T1 space, and does not release (`bb_QSM_IDPs` l. 44-57); a scan without a usable
-/// FLAIR gets no referenced map there.
+/// FLAIR gets no referenced map there. Measured with QSMxT's `uk-biobank` preset (SynthSeg lateral
+/// ventricles on the 0.8×0.8×3 mm SWI grid, 1 mm erosion, the mixture model) on 5 UK Biobank
+/// subjects × 2 visits, with UK Biobank's own brain mask supplied: the unreferenced map matches UK
+/// Biobank's (r ≥ 0.9999985, NRMSE ≤ 0.17 %), and the CSF value is below UK Biobank's in every
+/// session, by 3.4 ppb on average (0.7-5.0), so the referenced map is that much higher; partial
+/// volume of the ventricles with tissue on the thicker-sliced grid is the likely cause (not
+/// tested). Accepted as it is (20 Dec 2026, decision of the maintainer); a constant offset does not
+/// change within-cohort reliability or correlations.
 const UKB_DIFFERENCES: &[Difference] = &[
     STI_VSHARP_MASK,
     Difference {
         what: "The CSF reference value is measured in the lateral ventricles of the host's segmentation, on the susceptibility map's own grid.",
-        why: "UK Biobank measures it in a ventricle mask that its T2 FLAIR lesion step makes in T1 space and does not release, so a scan without a usable FLAIR scan would get no reference value.",
+        why: "UK Biobank measures it in a ventricle mask that its T2 FLAIR lesion step makes in T1 space and does not release, so a scan without a usable FLAIR scan would get no reference value; on UK Biobank data the value here came out 3.4 ppb below UK Biobank's on average (0.7-5.0 ppb, lower in every scan checked), so referenced values sit that much higher than UK Biobank's released ones.",
     },
 ];
 
