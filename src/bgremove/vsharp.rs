@@ -135,9 +135,6 @@
 //! grid, at the finest input voxel size ([`VsharpGrid::IsotropicFinest`]) or at a fixed spacing
 //! ([`VsharpGrid::Isotropic`]):
 //!
-//! 0. a voxel size that is exactly a float32 (a NIfTI header's) is taken as the shortest decimal
-//!    it stores, 0.800000011920929 → 0.8, as the scanner states it (`stored_decimal`: at 0.8 mm
-//!    exact ties in the mask resampling otherwise fall on the other side, astewartau/QSM.rs#491);
 //! 1. crop the field and mask to the mask's bounding box, made even along each axis as STI's
 //!    `MaskBoundingBox` does (`sti_even_box`), with a zero margin of
 //!    [`CROP_MARGIN`] native voxels per side (this also fixes where the working grid sits
@@ -442,7 +439,7 @@ fn vsharp_isotropic(
     progress: impl FnMut(usize, usize),
 ) -> (Vec<f64>, Vec<u8>) {
     let (nx, ny, nz) = grid.dims;
-    let vs = [grid.voxel_size.0, grid.voxel_size.1, grid.voxel_size.2].map(stored_decimal);
+    let vs = [grid.voxel_size.0, grid.voxel_size.1, grid.voxel_size.2];
     let mut local_out = vec![0.0; nx * ny * nz];
     let mut mask_out = vec![0u8; nx * ny * nz];
     let Some((lo, hi)) = bounding_box(mask, grid.dims) else { return (local_out, mask_out) };
@@ -525,30 +522,6 @@ fn vsharp_isotropic(
         }
     }
     (local_out, mask_out)
-}
-
-/// The voxel size the resampling uses: a value that is exactly a float32, as a NIfTI header's
-/// `pixdim` is, is taken as the shortest decimal that float32 stores (0.800000011920929 → 0.8);
-/// any other value is used as given.
-///
-/// The working-grid mask is thresholded at `> 0.5`, and at voxel sizes such as 0.8 or 1.2 mm
-/// some working samples fall exactly midway between two native samples, so the mask
-/// interpolates to exactly 0.5 there and the eighth digit of the voxel size decides which side
-/// those voxels fall. Scanners state the voxel size as a decimal (DICOM `PixelSpacing`, which UK
-/// Biobank's pipeline passes STI Suite's `V_SHARP`); the header stores it rounded to float32.
-/// Measured on UK Biobank's grid (256×288×48, 0.8×0.8×3 mm, a brain-sized ellipsoid, STI Suite
-/// `V_SHARP` in the verified `vsharp-sti` container given 0.8 mm, astewartau/QSM.rs#491): with
-/// the header's float32 the working mask differed, the eroded masks by 1,602 voxels and the
-/// local field by NRMSE 7.6e-3; with the decimal, the same eroded mask and NRMSE 1.3e-5
-/// (STI's float32). Voxel sizes exact in binary (1, 0.5, 0.75, 3 mm, …) are unchanged.
-fn stored_decimal(v: f64) -> f64 {
-    let f = v as f32;
-    if f64::from(f) == v {
-        // Rust prints the shortest decimal that reads back as the same float32
-        f.to_string().parse().unwrap_or(v)
-    } else {
-        v
-    }
 }
 
 /// STI Suite's `MaskBoundingBox(mask, voxelsize)` (V_SHARP's crop): the mask's bounding box made
@@ -1308,22 +1281,6 @@ mod tests {
         let p = VsharpParams { max_radius: 4.0, deconvolve: true, grid: VsharpGrid::Native, ..Default::default() };
         let expected = vsharp_with_radii(&af, &am, &ag, &vsharp_radii(&p), Some(p.threshold), p.ball, |_, _| {});
         assert_eq!(vsharp(&af, &am, &ag, &p, |_, _| {}).unwrap(), expected);
-    }
-
-    #[test]
-    fn header_voxel_sizes_resample_as_their_decimals() {
-        assert_eq!(stored_decimal(f64::from(0.8f32)), 0.8);
-        assert_eq!(stored_decimal(f64::from(1.2f32)), 1.2);
-        assert_eq!(stored_decimal(0.8), 0.8);
-        assert_eq!(stored_decimal(1.0), 1.0);
-        assert_eq!(stored_decimal(0.1 + 0.2), 0.1 + 0.2);
-        // The header's 0.8 mm gives the same V-SHARP as 0.8 mm itself, ties in the mask and all.
-        let (field, mask) = ellipsoid_case((40, 40, 12), (0.8, 0.8, 3.0), [13.0, 12.0, 14.0]);
-        let p = VsharpParams { max_radius: 4.0, ..Default::default() };
-        let decimal = vsharp(&field, &mask, &Grid::new(40, 40, 12, 0.8, 0.8, 3.0), &p, |_, _| {}).unwrap();
-        let h = f64::from(0.8f32);
-        let header = vsharp(&field, &mask, &Grid::new(40, 40, 12, h, h, 3.0), &p, |_, _| {}).unwrap();
-        assert_eq!(decimal, header);
     }
 
     #[test]
