@@ -2122,7 +2122,7 @@ pub static RULES: &[Rule] = &[
         UKB_SOURCE),
     reference("ukb.laplacian-keep-outside", &[UKB, method("field_mapping.unwrapping_algorithm", LAPLACIAN)],
         "field_mapping.laplacian_keep_outside", &[Bool(true)],
-        "UK Biobank gives V-SHARP the unwrapped field over the whole volume, and V-SHARP reads it outside the mask",
+        "UK Biobank gives V-SHARP the unwrapped field over the whole volume, with MRPhaseUnwrap's own constant, and V-SHARP reads it outside the mask and, at the volume's end slices, does not remove a constant",
         UKB_SOURCE),
     reference("ukb.echo-combination", &[UKB, MULTI_ECHO], "field_mapping.b0_estimation", WEIGHTED_AVG,
         "UK Biobank averages the unwrapped echoes with weights and divides by the same weighted mean echo time",

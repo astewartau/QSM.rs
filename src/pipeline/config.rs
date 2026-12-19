@@ -923,9 +923,10 @@ pub struct FieldMappingConfig {
     /// Keep the Laplacian-unwrapped, echo-combined field over the whole volume, not only inside
     /// the mask (default `false`). Only with Laplacian unwrapping of the masked phase
     /// (`laplacian_unmasked` off) and [`B0EstimationMethod::WeightedAvg`]: each echo's unwrapped
-    /// phase is kept everywhere (the Poisson solution continues smoothly outside the mask), its
-    /// constant ([`run_field_mapping`](super::run_field_mapping)'s alignment, the mean inside the
-    /// mask) is removed everywhere, and the echoes are combined at every voxel. UK Biobank does
+    /// phase is kept everywhere (the Poisson solution continues smoothly outside the mask) with
+    /// the constant its solve leaves (DC → 0 on the padded volume, as STI Suite's `MRPhaseUnwrap`;
+    /// the other paths remove each echo's masked mean instead), and the echoes are combined at
+    /// every voxel. UK Biobank does
     /// this: `MRPhaseUnwrap(mask .* phase)` gives the whole volume and its weighted combination
     /// `phs_comb` goes to `V_SHARP` unmasked, and STI Suite's `V_SHARP` reads the field outside
     /// the mask it is given. Measured on the QSM-CI in-vivo Prisma scan through UK Biobank's
@@ -933,6 +934,15 @@ pub struct FieldMappingConfig {
     /// given the whole volume at 3,514 voxels by up to 1.1 rad (NRMSE 0.93 %); with the whole
     /// volume, QSM.rs's `vsharp` matches the `ukb-qsm` container to 2e-6 rad (rule
     /// `ukb.laplacian-keep-outside`). The field's valid mask is still the brain mask.
+    ///
+    /// The constant matters to `V_SHARP`: where the mask reaches the volume's first or last slices
+    /// (UK Biobank's slab often cuts the cerebellum), its 1 mm resampling blends the field with the
+    /// zero crop margin, so a constant added to the field is not removed there. On a synthetic UK
+    /// Biobank-geometry case (Shi et al. 2022 subject 1 through qsm-forward, 256×288×48 at
+    /// 0.8×0.8×3 mm, mask reaching the first slice, QSM-CI `ukb-qsm` v3 as the reference;
+    /// astewartau/QSM.rs#491), removing each echo's masked mean left the field 0.044 ppm off
+    /// UK Biobank's and the local field NRMSE 0.10 % from it (744 voxels in the three lowest
+    /// slices), χ 0.080 %; with MRPhaseUnwrap's constant, 1e-6 % and 0.010 %.
     pub laplacian_keep_outside: bool,
     /// ROMEO's settings (default [`RomeoParams::default`], ROMEO.jl's API defaults).
     /// [`RomeoParams::romeo_cli`] gives the `romeo` command line's (`romeo3` weights with a
