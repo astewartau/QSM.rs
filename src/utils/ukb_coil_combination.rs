@@ -296,8 +296,11 @@ mod tests {
         ((p % DIMS.0) as f64, ((p / DIMS.0) % DIMS.1) as f64, (p / (DIMS.0 * DIMS.1)) as f64)
     }
 
+    /// Per channel, per echo.
+    type Channels = Vec<Vec<Vec<f64>>>;
+
     /// The fixture's channels: three, two echoes, with no signal at voxel 7 (`coilcomb_fixture.py`).
-    fn channels() -> (Vec<Vec<Vec<f64>>>, Vec<Vec<Vec<f64>>>) {
+    fn channels() -> (Channels, Channels) {
         let mag = |c: usize, e: usize| -> Vec<f64> {
             (0..N).map(|p| if p == 7 { 0.0 } else { 1.0 + 0.5 * (0.7 * p as f64 + 1.3 * c as f64 + 0.4 * e as f64).sin() }).collect()
         };
@@ -383,10 +386,10 @@ mod tests {
         let mask = vec![1u8; N];
         let g = grid();
         let err = |r: Result<CoilCombinationResult, InputError>| r.unwrap_err().0;
-        let none: Vec<Vec<Vec<f64>>> = vec![];
+        let none: Channels = vec![];
         assert!(err(ukb_coil_combine(&none, &none, &TES, &mask, &g)).contains("no channels"));
         assert!(err(ukb_coil_combine(&phases, &mags[..2], &TES, &mask, &g)).contains("2 magnitude channels"));
-        let one: Vec<Vec<Vec<f64>>> = phases.iter().map(|c| c[..1].to_vec()).collect();
+        let one: Channels = phases.iter().map(|c| c[..1].to_vec()).collect();
         assert!(err(ukb_coil_combine(&one, &one, &TES[..1], &mask, &g)).contains("at least two echoes"));
         assert!(err(ukb_coil_combine(&phases, &mags, &[1.0], &mask, &g)).contains("1 echo times for 2 echoes"));
         assert!(err(ukb_coil_combine(&phases, &mags, &[5.0, 5.0], &mask, &g)).contains("first two different"));
@@ -398,7 +401,7 @@ mod tests {
         short[2][1].pop();
         assert!(err(ukb_coil_combine(&short, &mags, &TES, &mask, &g)).contains("channel 2 echo 1 phase"));
         assert!(err(ukb_coil_combine(&phases, &mags, &TES, &mask[1..], &g)).contains("mask"));
-        assert!(err(ukb_coil_combine(&phases, &mags, &TES, &vec![0u8; N], &g)).contains("no voxel"));
+        assert!(err(ukb_coil_combine(&phases, &mags, &TES, &[0u8; N], &g)).contains("no voxel"));
     }
 
     // `coilcomb_fixture.py`: steps 3-6 of `ukb_coilcomb.py` on the fixture above.

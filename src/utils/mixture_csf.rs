@@ -41,9 +41,8 @@
 //! Every step follows the reference line by line, sums included: numpy's `sum` is pairwise
 //! ([`np_sum`]), and the elementary functions are [`portable_math`](super::portable_math) and
 //! `libm`'s `tgamma` (CPython's `math.gamma` in the reference), so native and WASM agree to the
-//! bit. A parity test against the reference script's output on synthetic data is still to be
-//! added (QSM.rs PR for the UK Biobank v1.5 port); `tests` checks the fit on data with a known
-//! Gaussian part.
+//! bit. There is no parity test against the reference script's own output yet; `tests` checks
+//! the fit on data with a known Gaussian part, its units and its handling of zeros.
 //!
 //! # Deviations
 //!
@@ -115,7 +114,7 @@ pub fn mixture_csf(values: &[f64]) -> Result<MixtureCsf, InputError> {
     let mean = np_sum(&data) / n as f64;
     let dev2: Vec<f64> = data.iter().map(|&v| (v - mean) * (v - mean)).collect();
     let std = (np_sum(&dev2) / n as f64).sqrt();
-    if !(std > 0.0) {
+    if std.is_nan() || std <= 0.0 {
         return Err(InputError("mixture_csf: the values are all equal".into()));
     }
     let x: Vec<f64> = data.iter().map(|&v| (v - mean) / std).collect();

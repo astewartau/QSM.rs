@@ -29,6 +29,39 @@ use crate::utils::QsmartParams;
 // Selection enums
 // =========================================================================
 
+/// How uncombined receive channels are combined into one phase and magnitude per echo, before
+/// anything else runs ([`FieldMappingConfig::coil_combination`]). QSM.rs's stages take combined
+/// echoes, so the host calls the chosen function on its per-channel data; this choice is in the
+/// config so that rules and toolbox pipelines can name it. Data the scanner has already combined
+/// is not combined again, whichever is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CoilCombination {
+    /// MCPC-3D-S as MriResearchTools' `mcpc3ds` ([`crate::fieldmap::mcpc3ds_combine`]): the HIP
+    /// unwrapped in its own robust mask, the channel offsets smoothed inside it. The host chooses
+    /// its unwrapper and smoothing.
+    #[default]
+    Mcpc3ds,
+    /// UK Biobank's own MCPC-3D-S ([`crate::fieldmap::ukb_coil_combine`], `UKBiobank_QSM.m`
+    /// l. 44-131): the HIP unwrapped by PRELUDE in a brain mask the host supplies (UK Biobank's
+    /// T1 brain mask on the SWI grid, [`crate::fieldmap::ukb_mask`]), the channel offsets
+    /// smoothed over the whole volume with σ = 4 voxels. It needs that mask; there is no
+    /// fallback (rule `ukb.coil-combination`).
+    Ukb,
+}
+
+impl CoilCombination {
+    /// Every variant.
+    pub const VARIANTS: [Self; 2] = [Self::Mcpc3ds, Self::Ukb];
+
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Mcpc3ds => "mcpc3ds",
+            Self::Ukb => "ukb",
+        }
+    }
+}
+
 /// Phase unwrapping algorithm
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UnwrappingAlgorithm {
@@ -607,6 +640,9 @@ impl Default for MaskingConfig {
 /// Field mapping configuration
 #[derive(Clone, Debug)]
 pub struct FieldMappingConfig {
+    /// How the host combines uncombined receive channels before field mapping (default
+    /// [`CoilCombination::Mcpc3ds`]); see [`CoilCombination`].
+    pub coil_combination: CoilCombination,
     pub unwrapping_algorithm: UnwrappingAlgorithm,
     /// Remove the echo-independent phase offset (MCPC-3D-S) before unwrapping multi-echo data
     /// (default true), with any unwrapper. Laplacian unwrapping does not remove it: it leaves
@@ -696,6 +732,7 @@ impl FieldMappingConfig {
 impl Default for FieldMappingConfig {
     fn default() -> Self {
         Self {
+            coil_combination: CoilCombination::Mcpc3ds,
             unwrapping_algorithm: UnwrappingAlgorithm::Romeo,
             phase_offset_removal: true,
             phase_offset_sigma_mm: ROMEO_CLI_PHASE_OFFSET_SIGMA_MM,

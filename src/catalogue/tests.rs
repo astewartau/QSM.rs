@@ -1,7 +1,7 @@
 use super::*;
 use crate::models::all_models;
 use crate::pipeline::{
-    B0EstimationMethod, BgRemovalAlgorithm, InhomogeneityCorrection, InversionAlgorithm, MaskOp,
+    B0EstimationMethod, BgRemovalAlgorithm, CoilCombination, InhomogeneityCorrection, InversionAlgorithm, MaskOp,
     MaskThresholdMethod, SeparationAlgorithm, UnwrappingAlgorithm,
 };
 use crate::segment::SynthSegVersion;
@@ -93,6 +93,8 @@ fn dispatched_stages() -> Vec<(Stage, Vec<&'static str>)> {
         // `None` is the absence of a correction, not a method.
         (Stage::InhomogeneityCorrection, every_variant!(InhomogeneityCorrection: None, Makehomogeneous, N4)
             .into_iter().filter(|c| *c != InhomogeneityCorrection::None).map(InhomogeneityCorrection::id).collect()),
+        (Stage::CoilCombination, every_variant!(CoilCombination: Mcpc3ds, Ukb)
+            .into_iter().map(CoilCombination::id).collect()),
         (Stage::Unwrapping, every_variant!(UnwrappingAlgorithm: Romeo, Laplacian, Prelude, MediRegionGrowing)
             .into_iter().map(UnwrappingAlgorithm::id).collect()),
         (Stage::EchoCombination, every_b0_method().iter().map(B0EstimationMethod::id).collect()),

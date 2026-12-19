@@ -583,6 +583,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("masking.largest_component", "Each mask section keeps only its largest 26-connected component (its LargestComponent refinement, bool)"),
     ("masking.imfill", "Each mask section's holes filled whatever their size, as MATLAB's imfill(·, 'holes') (its Imfill refinement, bool)"),
     ("masking.hd_bet.inference", "Each HD-BET step's inference: full-volume, sliding-window (HdBetInference::SLIDING_WINDOW), low-memory (HdBetInference::LOW_MEMORY) or custom-window"),
+    ("field_mapping.coil_combination", "How the host combines uncombined receive channels (CoilCombination::id): mcpc3ds or ukb"),
     ("field_mapping.unwrapping_algorithm", "Phase unwrapping (UnwrappingAlgorithm::id)"),
     ("field_mapping.romeo.weights", "ROMEO's edge weights (RomeoParams::weights_id): romeo4 (ROMEO.jl's :romeo), romeo3 (the romeo command line's with a magnitude: no phase linearity), romeo2, romeo6, bestpath or custom; only with ROMEO"),
     ("field_mapping.romeo.individual", "ROMEO unwraps each echo on its own instead of temporally from a template echo (RomeoParams::individual, bool); only with ROMEO on multi-echo field mapping"),
@@ -807,6 +808,7 @@ pub fn current(input: &RuleInput, facts: &ScanFacts, setting: &str) -> Option<Ve
                 })
             })
             .collect(),
+        "field_mapping.coil_combination" => one(Current::Choice(c.field_mapping.coil_combination.id())),
         "field_mapping.unwrapping_algorithm" => gated(
             inv_input.needs_field_mapping(),
             Current::Choice(c.field_mapping.unwrapping_algorithm.id()),
@@ -1091,6 +1093,9 @@ const fn unless_sep(values: &'static [Value]) -> Condition {
 /// UK Biobank's pipeline script, at the commit QSM-CI's verified `ukb-qsm` vendors.
 const UKB_SOURCE: &str = "UK Biobank QSM pipeline UKBiobank_QSM.m l. 158-226 (git.fmrib.ox.ac.uk/cwang/uk_biobank_qsm_pipeline; \
     Wang et al. 2022, Nat. Neurosci., doi:10.1038/s41593-022-01074-w); QSM.rs utils::phase_reliability";
+/// UK Biobank's coil combination, in pipeline v1.5.
+const UKB_V15_COIL_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/to_compile/UKBiobank_QSM.m l. 44-131 \
+    (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); QSM.rs utils::ukb_coil_combination";
 const UKB: Condition = method("bg_removal.ukb_mask_trim", &[Bool(true)]);
 /// UK Biobank's mask trimming is off (or not in play): STI Suite's GUI rules that UK Biobank,
 /// which calls STI Suite's functions from its own script, does not follow.
@@ -1994,27 +1999,35 @@ pub static RULES: &[Rule] = &[
         source: "STI Suite 3.0 QSM_GUI, probed headless (QSM.rs IlsqrParams::pad_mm, #293)",
     },
     // ---------------------------------------------------------------- UK Biobank
-    // UK Biobank's QSM pipeline (UKBiobank_QSM.m), from the point where the coil-combined phase
-    // exists: its phase-reliability mask trimming (the trigger, BgRemovalConfig::ukb_mask_trim)
-    // around STI Suite's MRPhaseUnwrap, V_SHARP and QSM_iLSQR, called as functions with UK
-    // Biobank's own arguments, not through STI Suite's GUI. So the STI GUI's own choices (its
-    // threshold mask, raw-phase unwrapping, summed echoes, PolishMask, 40 iterations and 12 mm
-    // padding) are scoped out of it (NOT_UKB), and these replace them. What the functions do
-    // whoever calls them (V_SHARP's radii, grid and no deconvolution; QSM_iLSQR's single
-    // precision) stays with the `sti.*` rules, which fire here too. UK Biobank's brain mask is its
-    // T1 structural mask registered to the SWI, which the SWI alone cannot give, so no reference
-    // rule names a mask. `ukb.mask-hd-bet` names HD-BET on the magnitude in its place: a measured
-    // stand-in, not the authors' setting, and an intentional difference the pipeline's `differences` state
-    // (reference_pipelines.rs, decision 202). No rule names its coil combination (MCPC-3D-S),
-    // which is upstream of a coil-combined phase.
-    measured_better("ukb.mask-hd-bet", &[UKB], "masking.generator", &[Choice("hd-bet")],
-        "UK Biobank's own mask comes from its T1 scan, which an SWI run does not have; HD-BET on the magnitude came closest to it",
+    // UK Biobank's QSM pipeline (UKBiobank_QSM.m): its phase-reliability mask trimming (the
+    // trigger, BgRemovalConfig::ukb_mask_trim) around STI Suite's MRPhaseUnwrap, V_SHARP and
+    // QSM_iLSQR, called as functions with UK Biobank's own arguments, not through STI Suite's GUI.
+    // So the STI GUI's own choices (its threshold mask, raw-phase unwrapping, summed echoes,
+    // PolishMask, 40 iterations and 12 mm padding) are scoped out of it (NOT_UKB), and these
+    // replace them. What the functions do whoever calls them (V_SHARP's radii, grid and no
+    // deconvolution; QSM_iLSQR's single precision) stays with the `sti.*` rules, which fire here
+    // too. Before that, UK Biobank combines its channels with its own MCPC-3D-S
+    // (`ukb.coil-combination`). Its brain mask is its T1 brain mask warped to the SWI and cut at
+    // 0.6, which the host supplies (UK Biobank releases it as QSM_mask; utils::ukb_mask), so no
+    // rule names a mask generator: a supplied mask is not a QSM.rs setting. Its field strength is
+    // the DICOM's nominal MagneticFieldStrength (l. 151) and its released map is referenced to a
+    // mixture-model CSF value on the ventricles (bb_QSM_IDPs l. 74-88; utils::mixture_csf); both
+    // are host-side (ScanMetadata::field_strength, a region reference), so neither has a rule
+    // (reference_pipelines.rs, UK Biobank).
+    reference("ukb.coil-combination", &[UKB], "field_mapping.coil_combination", &[Choice("ukb")],
+        "UK Biobank combines its receive channels with its own MCPC-3D-S, unwrapping the echoes' inner product with PRELUDE in its brain mask",
+        UKB_V15_COIL_SOURCE),
+    // HD-BET on the magnitude, for a run with no T1 mask to supply: a measured stand-in for UK
+    // Biobank's mask, not the authors' setting. Suggested, not preselected: with UK Biobank's own
+    // mask supplied (the pipeline's default), that mask is UK Biobank's, and HD-BET is not better.
+    suggest("ukb.mask-hd-bet", &[UKB], "masking.generator", &[Choice("hd-bet")],
+        "Without UK Biobank's own T1 brain mask, HD-BET on the magnitude came closest to it of the masks an SWI alone can give",
         "QSM.rs pipeline::reference_pipelines docs (UK Biobank, decision 202): SWI-only masks compared with \
          UK Biobank's registered T1 mask"),
     // The window mode the comparison above measured. HD-BET on the whole volume gave a mask
     // 0.5-1 % smaller on UK Biobank data, mostly at the inferior edge, which is where the
-    // head-size bias of the comparison came from; so the pipeline keeps the window, while hosts'
-    // HD-BET elsewhere may run on the whole volume.
+    // head-size bias of the comparison came from; so HD-BET under this pipeline keeps the window,
+    // while hosts' HD-BET elsewhere may run on the whole volume.
     measured_better("ukb.mask-hd-bet-window", &[UKB, method("masking.generator", &[Choice("hd-bet")])],
         "masking.hd_bet.inference", &[Choice("sliding-window")],
         "HD-BET runs in sliding windows, as in the comparison that chose it",
@@ -2072,8 +2085,6 @@ pub static RULES: &[Rule] = &[
         reason: "UK Biobank pads iLSQR's grid by 64 mm per side",
         source: UKB_SOURCE,
     },
-    reference("ukb.reference-none", &[UKB], "reference", &[Choice("none")],
-        "UK Biobank keeps iLSQR's susceptibility as it is, without referencing it", UKB_SOURCE),
     reference("resharp.radius", &[bg(&[Choice("resharp")])], "bg_removal.resharp.radius",
         &[Number(3.0)],
         "RESHARP's author's code defaults to a 3 mm kernel",
@@ -2945,6 +2956,7 @@ mod tests {
             })),
             ("sti.echo-combination", Case::new(|c| { inversion(I::Star)(c); linear_fit(c) })),
             ("sti.echo-weights", Case::new(inversion(I::Ilsqr))),
+            ("ukb.coil-combination", Case::new(ukb)),
             ("ukb.mask-hd-bet", Case::new(ukb)),
             ("ukb.mask-hd-bet-window", Case::new(|c| {
                 ukb(c);
@@ -2970,7 +2982,6 @@ mod tests {
             ("ukb.bg-vsharp", Case::new(|c| { ukb(c); background(B::Pdf)(c) })),
             ("ukb.ilsqr-iterations", Case::new(|c| { ukb(c); inversion(I::Ilsqr)(c); c.cfg.inversion.ilsqr.max_iter = 40 })),
             ("ukb.ilsqr-pad", Case::new(|c| { ukb(c); inversion(I::Ilsqr)(c) })),
-            ("ukb.reference-none", Case::new(ukb)),
             ("qsmart.mask-bet", Case::new(inversion(I::Qsmart))),
             ("qsmart.inner-inversion", Case::new(|c| {
                 inversion(I::Qsmart)(c);
