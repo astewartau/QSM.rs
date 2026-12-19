@@ -68,7 +68,8 @@
 //!   - *Mask*: UK Biobank's T1 brain mask brought to the SWI with its gradient-distortion
 //!     correction and cut at 0.6 (`bb_QSM_main` l. 106-155, `UKBiobank_QSM.m` l. 67-69;
 //!     [`ukb_mask`](crate::fieldmap::ukb_mask)), which UK Biobank releases as `QSM_mask` and the
-//!     host supplies; a supplied mask is not a QSM.rs setting, so no rule names it. On UK Biobank
+//!     host is given (rules `ukb.mask-supplied`, `ukb.mask-supplied-threshold`;
+//!     [`MaskSource::Supplied`](super::config::MaskSource::Supplied)). On UK Biobank
 //!     data (10 sessions), the pipeline with `QSM_mask` was NRMSE 0.3-0.65 % (r 0.99999) from UK
 //!     Biobank's unreferenced map, and with the T1 mask registered without the distortion
 //!     correction 13-17 % (r 0.985-0.991): the mask was the largest difference. The options:
@@ -80,20 +81,26 @@
 //!     (suggested, never preselected) and `ukb.mask-hd-bet-window`; and a robust threshold, which
 //!     gave the same reliability on UK Biobank's repeat scans.
 //!   - *Coil combination*: UK Biobank's own MCPC-3D-S, the HIP unwrapped by PRELUDE in that mask
-//!     (rule `ukb.coil-combination`; [`ukb_coil_combine`](crate::fieldmap::ukb_coil_combine)).
+//!     (rule `ukb.coil-combination`; [`ukb_coil_combine`](crate::fieldmap::ukb_coil_combine)),
+//!     which needs that mask whoever chooses it (rule `ukb-coil.mask-supplied`, required).
 //!     Option: MriResearchTools' MCPC-3D-S.
 //!   - *Field strength*: the DICOM's nominal `MagneticFieldStrength` (`UKBiobank_QSM.m` l. 151),
-//!     which the host sets as [`ScanMetadata::field_strength`](super::config::ScanMetadata::field_strength);
-//!     QSM.rs has no setting for where it comes from, so no rule names it, and the shared
-//!     centre-frequency difference ([`DIFFERENCES`]) is not listed for this pipeline. Option: the
+//!     which the host sets as [`ScanMetadata::field_strength`](super::config::ScanMetadata::field_strength)
+//!     (rule `ukb.field-strength-nominal`; [`FieldStrengthSource`](super::config::FieldStrengthSource)),
+//!     so the shared centre-frequency difference ([`DIFFERENCES`]) is not listed for this
+//!     pipeline. Option: the
 //!     centre frequency, which gave χ 3.5-3.6 % larger on UK Biobank data.
 //!   - *Reference*: UK Biobank's released map is χ minus the Gaussian mean of a mixture model of χ
 //!     in its eroded ventricle mask (`bb_QSM_IDPs` l. 16-88;
-//!     [`mixture_csf`](crate::utils::mixture_csf)); the host measures it on its ventricle region
-//!     and subtracts it, as referencing to a region is the host's. Option: the ventricles' median.
+//!     [`mixture_csf`](crate::utils::mixture_csf)); the host measures it on the lateral ventricles
+//!     of its segmentation and subtracts it, as referencing to a region is the host's (rules
+//!     `ukb.reference-csf`, `ukb.reference-ventricles`, `ukb.reference-mixture-csf`;
+//!     [`QsmReference::Region`](super::config::QsmReference::Region)). Option: the ventricles'
+//!     median ([`RegionStatistic::Median`](super::config::RegionStatistic::Median)).
 //!   - *Phase scaling*: the fixed 12-bit range (`UKBiobank_QSM.m` l. 20, 39;
 //!     [`scale_phases_from_range`](super::scale_phases_from_range)), which the host applies when
-//!     it reads the phase.
+//!     it reads the phase (rule `ukb.phase-scaling`;
+//!     [`PhaseScaling::Fixed12Bit`](super::config::PhaseScaling::Fixed12Bit)).
 //!
 //!   The pipeline runs no deep-learning model by default ([`ReferencePipeline::models`]).
 
@@ -265,7 +272,7 @@ const DECOMPOSE_DIFFERENCES: &[Difference] = &[Difference {
 const UKB_DIFFERENCES: &[Difference] = &[
     STI_VSHARP_MASK,
     Difference {
-        what: "The CSF reference value is measured in the ventricles of the host's segmentation, on the susceptibility map's own grid.",
+        what: "The CSF reference value is measured in the lateral ventricles of the host's segmentation, on the susceptibility map's own grid, without UK Biobank's 1 mm erosion.",
         why: "UK Biobank measures it in a ventricle mask that its T2 FLAIR lesion step makes in T1 space and does not release, so a scan without a usable FLAIR scan would get no reference value.",
     },
 ];
@@ -468,7 +475,7 @@ pub static REFERENCE_PIPELINES: &[ReferencePipeline] = &[
         choose_reasons: &["UK Biobank inverts its trimmed local field with STI Suite's iLSQR", "UK Biobank trims its mask to voxels with reliable phase, before and after background removal"],
         source: "UK Biobank pipeline v1.5 bb_QSM_pipeline (UKBiobank_QSM.m, bb_QSM_main, bb_QSM_IDPs, Mix_Mod_IDPs_CSF.py; \
                  git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); Wang et al. 2022 Nat. Neurosci.; \
-                 the host supplies UK Biobank's T1 brain mask, the nominal field strength and the ventricle region",
+                 the host is given UK Biobank's T1 brain mask on the SWI grid (QSM_mask)",
         reasoned: &[],
     },
 ];

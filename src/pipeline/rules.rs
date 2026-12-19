@@ -569,6 +569,8 @@ impl<'a> RuleInput<'a> {
 
 /// Every setting path a rule may name, with what it is. [`current`] reads each of them.
 pub const SETTINGS: &[(&str, &str)] = &[
+    ("masking.source", "Where the brain mask comes from (MaskSource::id): recipe (the mask sections) or supplied (a mask the host is given)"),
+    ("masking.supplied_threshold", "How a supplied mask is made binary (SuppliedMaskThreshold::id): above-0.5 or at-least-0.6; only with a supplied mask"),
     ("masking.generator", "Each mask section's generator (MaskOp::id)"),
     ("masking.input", "Each mask section's input image (MaskingInput::id): magnitude-first, magnitude (RSS over echoes), magnitude-last or phase-quality"),
     ("masking.inhomogeneity_correction", "The host's correction of the magnitude before masking (InhomogeneityCorrection::id): none, makehomogeneous or n4"),
@@ -584,6 +586,8 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("masking.imfill", "Each mask section's holes filled whatever their size, as MATLAB's imfill(·, 'holes') (its Imfill refinement, bool)"),
     ("masking.hd_bet.inference", "Each HD-BET step's inference: full-volume, sliding-window (HdBetInference::SLIDING_WINDOW), low-memory (HdBetInference::LOW_MEMORY) or custom-window"),
     ("field_mapping.coil_combination", "How the host combines uncombined receive channels (CoilCombination::id): mcpc3ds or ukb"),
+    ("field_mapping.phase_scaling", "How the host brings stored phase into radians (PhaseScaling::id): observed or fixed-12-bit"),
+    ("field_mapping.field_strength_source", "Where the host takes the field strength from (FieldStrengthSource::id): centre-frequency or nominal"),
     ("field_mapping.unwrapping_algorithm", "Phase unwrapping (UnwrappingAlgorithm::id)"),
     ("field_mapping.romeo.weights", "ROMEO's edge weights (RomeoParams::weights_id): romeo4 (ROMEO.jl's :romeo), romeo3 (the romeo command line's with a magnitude: no phase linearity), romeo2, romeo6, bestpath or custom; only with ROMEO"),
     ("field_mapping.romeo.individual", "ROMEO unwraps each echo on its own instead of temporally from a template echo (RomeoParams::individual, bool); only with ROMEO on multi-echo field mapping"),
@@ -651,7 +655,9 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("inversion.qsmart.ilsqr_pad_mm", "QSMART's iLSQR padding, mm; only with QSMART"),
     ("inversion.qsmart.offset_grid", "QSMART's offset-adjustment dipole grid: fft or qsmart-reference (QsmartOffsetGrid::id); only with QSMART"),
     ("inversion.qsmart.frangi_c_mode", "How QSMART's Frangi c is set: absolute or relative (FrangiC::id); only with QSMART"),
-    ("reference", "QSM referencing (QsmReference: mean or none)"),
+    ("reference", "QSM referencing (QsmReference::id): mean, none or region (a value the host measures on a region and subtracts)"),
+    ("reference.region", "The region a region reference is measured on (ReferenceRegion::id): lateral-ventricles or other; only with a region reference"),
+    ("reference.statistic", "The statistic a region reference subtracts (RegionStatistic::id): mean, median or mixture-csf; only with a region reference"),
     ("qsm_per_echo", "A QSM per echo, and their mean, instead of one QSM from the echo-combined field (QsmPipelineConfig::qsm_per_echo, bool)"),
     ("tukey_window", "Taper ratio of the χ-separation toolbox's k-space Tukey window on the complex echoes, 0 = none (QsmPipelineConfig::tukey_window)"),
     ("separation.algorithm", "χ-separation (SeparationAlgorithm::id)"),
@@ -845,10 +851,14 @@ pub fn current(input: &RuleInput, facts: &ScanFacts, setting: &str) -> Option<Ve
         "field_mapping.bipolar_correction" => gated(combines, Current::Bool(c.field_mapping.bipolar_correction)),
         "qsm_per_echo" => one(Current::Bool(c.qsm_per_echo)),
         "tukey_window" => one(Current::Number(c.tukey_window)),
-        "reference" => one(Current::Choice(match c.reference {
-            super::config::QsmReference::Mean => "mean",
-            super::config::QsmReference::None => "none",
-        })),
+        "reference" => one(Current::Choice(c.reference.id())),
+        "reference.region" => gated(c.reference == super::config::QsmReference::Region, Current::Choice(c.reference_region.id())),
+        "reference.statistic" => gated(c.reference == super::config::QsmReference::Region, Current::Choice(c.reference_statistic.id())),
+        "masking.source" => one(Current::Choice(c.masking.source.id())),
+        "masking.supplied_threshold" => gated(c.masking.source == super::config::MaskSource::Supplied,
+            Current::Choice(c.masking.supplied_threshold.id())),
+        "field_mapping.phase_scaling" => one(Current::Choice(c.field_mapping.phase_scaling.id())),
+        "field_mapping.field_strength_source" => one(Current::Choice(c.field_mapping.field_strength_source.id())),
         "field_mapping.laplacian_solver" => {
             use crate::unwrap::LaplacianSolver as L;
             gated(
@@ -1096,6 +1106,20 @@ const UKB_SOURCE: &str = "UK Biobank QSM pipeline UKBiobank_QSM.m l. 158-226 (gi
 /// UK Biobank's coil combination, in pipeline v1.5.
 const UKB_V15_COIL_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/to_compile/UKBiobank_QSM.m l. 44-131 \
     (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); QSM.rs utils::ukb_coil_combination";
+/// UK Biobank pipeline v1.5's other steps (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5,
+/// 0e39a7f, `bb_QSM_pipeline/`).
+const UKB_V15_MASK_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/bb_QSM_main l. 106-155 \
+    (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f)";
+const UKB_V15_THRESHOLD_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/to_compile/UKBiobank_QSM.m l. 67-69 \
+    (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); QSM.rs fieldmap::ukb_mask";
+const UKB_V15_PHASE_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/to_compile/UKBiobank_QSM.m l. 20, 39 \
+    (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); QSM.rs pipeline::scale_phases_from_range";
+const UKB_V15_FIELD_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/to_compile/UKBiobank_QSM.m l. 151 \
+    (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f)";
+const UKB_V15_IDP_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/bb_QSM_IDPs l. 16-59, 74-88 \
+    (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f)";
+const UKB_V15_MIXTURE_SOURCE: &str = "UK Biobank pipeline v1.5 bb_QSM_pipeline/Mix_Mod_IDPs_CSF.py l. 20-48, bb_QSM_IDPs l. 74-88 \
+    (git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); QSM.rs utils::mixture_csf";
 const UKB: Condition = method("bg_removal.ukb_mask_trim", &[Bool(true)]);
 /// UK Biobank's mask trimming is off (or not in play): STI Suite's GUI rules that UK Biobank,
 /// which calls STI Suite's functions from its own script, does not follow.
@@ -2007,20 +2031,59 @@ pub static RULES: &[Rule] = &[
     // replace them. What the functions do whoever calls them (V_SHARP's radii, grid and no
     // deconvolution; QSM_iLSQR's single precision) stays with the `sti.*` rules, which fire here
     // too. Before that, UK Biobank combines its channels with its own MCPC-3D-S
-    // (`ukb.coil-combination`). Its brain mask is its T1 brain mask warped to the SWI and cut at
-    // 0.6, which the host supplies (UK Biobank releases it as QSM_mask; utils::ukb_mask), so no
-    // rule names a mask generator: a supplied mask is not a QSM.rs setting. Its field strength is
-    // the DICOM's nominal MagneticFieldStrength (l. 151) and its released map is referenced to a
-    // mixture-model CSF value on the ventricles (bb_QSM_IDPs l. 74-88; utils::mixture_csf); both
-    // are host-side (ScanMetadata::field_strength, a region reference), so neither has a rule
-    // (reference_pipelines.rs, UK Biobank).
+    // (`ukb.coil-combination`), in its T1 brain mask warped to the SWI and cut at 0.6, which the
+    // host is given (UK Biobank releases it as QSM_mask; `ukb.mask-supplied`,
+    // `ukb.mask-supplied-threshold`); it scales the stored phase by the scanner's fixed 12-bit range
+    // (`ukb.phase-scaling`), converts to ppm with the nominal field strength
+    // (`ukb.field-strength-nominal`), and references its released map to the Gaussian mean of a
+    // mixture model of χ in the lateral ventricles (`ukb.reference-csf`,
+    // `ukb.reference-ventricles`, `ukb.reference-mixture-csf`). Those are host-side steps
+    // (reference_pipelines.rs, UK Biobank); the config names them so the pipeline can.
     reference("ukb.coil-combination", &[UKB], "field_mapping.coil_combination", &[Choice("ukb")],
         "UK Biobank combines its receive channels with its own MCPC-3D-S, unwrapping the echoes' inner product with PRELUDE in its brain mask",
         UKB_V15_COIL_SOURCE),
+    reference("ukb.mask-supplied", &[UKB], "masking.source", &[Choice("supplied")],
+        "UK Biobank masks with its T1 brain mask brought onto the SWI, which it releases with the scan, not with a mask made from the SWI",
+        UKB_V15_MASK_SOURCE),
+    reference("ukb.mask-supplied-threshold", &[UKB, method("masking.source", &[Choice("supplied")])],
+        "masking.supplied_threshold", &[Choice("at-least-0.6")],
+        "UK Biobank keeps the voxels of its fractional T1 brain mask of at least 0.6",
+        UKB_V15_THRESHOLD_SOURCE),
+    reference("ukb.phase-scaling", &[UKB], "field_mapping.phase_scaling", &[Choice("fixed-12-bit")],
+        "UK Biobank maps the scanner's 12-bit phase range to [-π, π], whatever range a scan's phase reaches",
+        UKB_V15_PHASE_SOURCE),
+    reference("ukb.field-strength-nominal", &[UKB], "field_mapping.field_strength_source", &[Choice("nominal")],
+        "UK Biobank converts to ppm with the nominal field strength the DICOM header gives",
+        UKB_V15_FIELD_SOURCE),
+    reference("ukb.reference-csf", &[UKB], "reference", &[Choice("region")],
+        "UK Biobank's released susceptibility map is referenced to the CSF in the ventricles",
+        UKB_V15_IDP_SOURCE),
+    reference("ukb.reference-ventricles", &[UKB, method("reference", &[Choice("region")])], "reference.region",
+        &[Choice("lateral-ventricles")],
+        "UK Biobank measures its CSF value in the lateral ventricles",
+        UKB_V15_IDP_SOURCE),
+    reference("ukb.reference-mixture-csf", &[UKB, method("reference", &[Choice("region")])], "reference.statistic",
+        &[Choice("mixture-csf")],
+        "UK Biobank's CSF value is the Gaussian mean of a three-component mixture model of the ventricles' susceptibility",
+        UKB_V15_MIXTURE_SOURCE),
+    // UK Biobank's coil combination unwraps the HIP in a brain mask it is given and has no way
+    // to make one (utils::ukb_coil_combination; UKBiobank_QSM.m l. 67-72), whoever chooses it.
+    Rule {
+        id: "ukb-coil.mask-supplied",
+        when: &[method("field_mapping.coil_combination", &[Choice("ukb")])],
+        setting: "masking.source",
+        expect: Test::OneOf { values: &[Choice("supplied")] },
+        default: Choice("supplied"),
+        unit: Unit::None,
+        strength: Strength::Required,
+        basis: Basis::Implementation,
+        reason: "UK Biobank's coil combination unwraps the echoes' inner product in a supplied brain mask, and cannot make one",
+        source: UKB_V15_COIL_SOURCE,
+    },
     // HD-BET on the magnitude, for a run with no T1 mask to supply: a measured stand-in for UK
     // Biobank's mask, not the authors' setting. Suggested, not preselected: with UK Biobank's own
     // mask supplied (the pipeline's default), that mask is UK Biobank's, and HD-BET is not better.
-    suggest("ukb.mask-hd-bet", &[UKB], "masking.generator", &[Choice("hd-bet")],
+    suggest("ukb.mask-hd-bet", &[UKB, method("masking.source", &[Choice("recipe")])], "masking.generator", &[Choice("hd-bet")],
         "Without UK Biobank's own T1 brain mask, HD-BET on the magnitude came closest to it of the masks an SWI alone can give",
         "QSM.rs pipeline::reference_pipelines docs (UK Biobank, decision 202): SWI-only masks compared with \
          UK Biobank's registered T1 mask"),
@@ -2957,6 +3020,14 @@ mod tests {
             ("sti.echo-combination", Case::new(|c| { inversion(I::Star)(c); linear_fit(c) })),
             ("sti.echo-weights", Case::new(inversion(I::Ilsqr))),
             ("ukb.coil-combination", Case::new(ukb)),
+            ("ukb.mask-supplied", Case::new(ukb)),
+            ("ukb.mask-supplied-threshold", Case::new(|c| { ukb(c); c.cfg.masking.source = MaskSource::Supplied })),
+            ("ukb.phase-scaling", Case::new(ukb)),
+            ("ukb.field-strength-nominal", Case::new(ukb)),
+            ("ukb.reference-csf", Case::new(ukb)),
+            ("ukb.reference-ventricles", Case::new(|c| { ukb(c); c.cfg.reference = QsmReference::Region })),
+            ("ukb.reference-mixture-csf", Case::new(|c| { ukb(c); c.cfg.reference = QsmReference::Region })),
+            ("ukb-coil.mask-supplied", Case::new(|c| { c.cfg.field_mapping.coil_combination = CoilCombination::Ukb })),
             ("ukb.mask-hd-bet", Case::new(ukb)),
             ("ukb.mask-hd-bet-window", Case::new(|c| {
                 ukb(c);
