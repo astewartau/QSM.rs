@@ -45,7 +45,7 @@ pub enum CoilCombination {
     /// l. 44-131): the HIP unwrapped by PRELUDE in a brain mask the host supplies (UK Biobank's
     /// T1 brain mask on the SWI grid, [`crate::fieldmap::ukb_mask`]), the channel offsets
     /// smoothed over the whole volume with σ = 4 voxels. It needs that mask; there is no
-    /// fallback (rule `ukb.coil-combination`).
+    /// fallback (rules `ukb.coil-combination`, and `ukb-coil.mask-supplied`, required).
     Ukb,
 }
 

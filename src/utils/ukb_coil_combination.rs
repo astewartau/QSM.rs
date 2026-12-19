@@ -79,7 +79,7 @@
 //!
 //! # Pipeline rules
 //!
-//! `ukb.coil-combination`.
+//! `ukb.coil-combination`; `ukb-coil.mask-supplied` (required: the mask is supplied).
 
 use super::fibermetric::imgaussfilt3;
 use super::multi_echo::CoilCombinationResult;
