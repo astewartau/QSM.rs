@@ -81,7 +81,7 @@ pub use smv::smv;
 pub use sharp::{sharp, SharpParams, SharpVariant};
 pub use resharp::{resharp, ResharpParams};
 pub use vsharp::{vsharp, VsharpBall, VsharpGrid, VsharpParams};
-pub use pdf::{pdf, DipoleKernelSpace, PdfParams};
+pub use pdf::{b0_is_oblique, pdf, DipoleKernelSpace, PdfParams};
 pub use ismv::{ismv, IsmvParams, IsmvVariant};
 pub use lbv::{lbv, lbv_multigrid, LbvParams, LbvPrecision};
 pub use sdf::{sdf, sdf_curvature, sdf_simple, sdf_with_maps, SdfMap, SdfParams};
