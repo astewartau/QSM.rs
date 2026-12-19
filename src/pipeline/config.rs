@@ -29,6 +29,116 @@ use crate::utils::QsmartParams;
 // Selection enums
 // =========================================================================
 
+/// How uncombined receive channels are combined into one phase and magnitude per echo, before
+/// anything else runs ([`FieldMappingConfig::coil_combination`]). QSM.rs's stages take combined
+/// echoes, so the host calls the chosen function on its per-channel data; this choice is in the
+/// config so that rules and toolbox pipelines can name it. Data the scanner has already combined
+/// is not combined again, whichever is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CoilCombination {
+    /// MCPC-3D-S as MriResearchTools' `mcpc3ds` ([`crate::fieldmap::mcpc3ds_combine`]): the HIP
+    /// unwrapped in its own robust mask, the channel offsets smoothed inside it. The host chooses
+    /// its unwrapper and smoothing.
+    #[default]
+    Mcpc3ds,
+    /// UK Biobank's own MCPC-3D-S ([`crate::fieldmap::ukb_coil_combine`], `UKBiobank_QSM.m`
+    /// l. 44-131): the HIP unwrapped by PRELUDE in a brain mask the host supplies (UK Biobank's
+    /// T1 brain mask on the SWI grid, [`crate::fieldmap::ukb_mask`]), the channel offsets
+    /// smoothed over the whole volume with σ = 4 voxels. It needs that mask; there is no
+    /// fallback (rules `ukb.coil-combination`, and `ukb-coil.mask-supplied`, required).
+    Ukb,
+}
+
+impl CoilCombination {
+    /// Every variant.
+    pub const VARIANTS: [Self; 2] = [Self::Mcpc3ds, Self::Ukb];
+
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Mcpc3ds => "mcpc3ds",
+            Self::Ukb => "ukb",
+        }
+    }
+}
+
+/// How the host brings stored phase into radians before anything else reads it
+/// ([`FieldMappingConfig::phase_scaling`]). QSM.rs's stages take phase in radians, so the host
+/// applies the choice ([`PhaseScaling::apply`]) when it reads the phase; it is in the config so
+/// that rules and toolbox pipelines can name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PhaseScaling {
+    /// From the phase itself ([`scale_phases_to_pi`](super::scale_phases_to_pi)): radians are
+    /// kept, anything else maps its observed range over every echo to [−π, π].
+    #[default]
+    Observed,
+    /// The scanner's 12-bit range, `[−4096, 4096]` in the rescaled units Siemens phase is stored
+    /// in (`RescaleSlope` 2, `RescaleIntercept` −4096, as dcm2niix and QSMxT's `dicom-convert`
+    /// write it), mapped to [−π, π] ([`scale_phases_from_range`](super::scale_phases_from_range)):
+    /// UK Biobank's `((raw − 2048)/2048)·π` on the raw integers (`UKBiobank_QSM.m` l. 20, 39, UK
+    /// Biobank pipeline v1.5; rule `ukb.phase-scaling`). The observed range of such phase is at most
+    /// [0, 4095] raw, so [`Self::Observed`] gives a slope 4096/4095 (0.024 %) steeper.
+    Fixed12Bit,
+}
+
+impl PhaseScaling {
+    /// Every variant.
+    pub const VARIANTS: [Self; 2] = [Self::Observed, Self::Fixed12Bit];
+
+    /// The stored range of [`Self::Fixed12Bit`] phase, in rescaled units.
+    pub const RANGE_12_BIT: (f64, f64) = (-4096.0, 4096.0);
+
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Fixed12Bit => "fixed-12-bit",
+        }
+    }
+
+    /// Bring every echo's phase (and every coil's, for uncombined channels) into radians, in place,
+    /// with one conversion for all of them.
+    pub fn apply<T: AsMut<[f64]>>(self, echoes: &mut [T]) {
+        match self {
+            Self::Observed => super::scale_phases_to_pi(echoes),
+            Self::Fixed12Bit => {
+                let (lo, hi) = Self::RANGE_12_BIT;
+                super::scale_phases_from_range(echoes, lo, hi).expect("a valid fixed range");
+            }
+        }
+    }
+}
+
+/// Where the host takes [`ScanMetadata::field_strength`] from, which every conversion to ppm
+/// scales with ([`FieldMappingConfig::field_strength_source`]). In the config so that rules and
+/// toolbox pipelines can name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FieldStrengthSource {
+    /// The scanner's centre frequency over γ̄ (DICOM `ImagingFrequency`), when the scan gives it;
+    /// otherwise the nominal field. The field the scanner actually ran at: Siemens' 3 T systems run
+    /// at about 2.89 T (the shared difference in
+    /// [`DIFFERENCES`](super::reference_pipelines::DIFFERENCES)).
+    #[default]
+    CentreFrequency,
+    /// The nominal field strength (DICOM `MagneticFieldStrength`), as UK Biobank converts
+    /// (`UKBiobank_QSM.m` l. 151, pipeline v1.5; rule `ukb.field-strength-nominal`). On UK Biobank
+    /// data the centre frequency gives χ 3.5-3.6 % larger.
+    Nominal,
+}
+
+impl FieldStrengthSource {
+    /// Every variant.
+    pub const VARIANTS: [Self; 2] = [Self::CentreFrequency, Self::Nominal];
+
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::CentreFrequency => "centre-frequency",
+            Self::Nominal => "nominal",
+        }
+    }
+}
+
 /// Phase unwrapping algorithm
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UnwrappingAlgorithm {
@@ -347,6 +457,145 @@ impl Default for B0EstimationMethod {
 pub enum QsmReference {
     Mean,
     None,
+    /// A value the host measures on a region of its segmentation
+    /// ([`QsmPipelineConfig::reference_region`], with [`QsmPipelineConfig::reference_statistic`])
+    /// and subtracts: referencing to a region is the host's. [`apply_reference`](super::apply_reference)
+    /// only masks for it, as for [`Self::None`]. UK Biobank's released map is referenced this
+    /// way (rule `ukb.reference-csf`).
+    Region,
+}
+
+impl QsmReference {
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::None => "none",
+            Self::Region => "region",
+        }
+    }
+}
+
+/// The region a [`QsmReference::Region`] reference is measured on, as rules name it. The host
+/// resolves its own region names to these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReferenceRegion {
+    /// Any region other than those named here.
+    #[default]
+    Other,
+    /// The lateral and inferior lateral ventricles of both hemispheres (SynthSeg labels 4, 5, 43
+    /// and 44, [`crate::segment`]): UK Biobank's CSF region, `T1_unbiased_ventmask` from its
+    /// BIANCA step (`bb_QSM_IDPs` l. 44-57, pipeline v1.5), which covers the lateral ventricles;
+    /// rule `ukb.reference-ventricles`. UK Biobank measures on that mask in T1 space, eroded by
+    /// a 1 mm sphere ([`QsmPipelineConfig::reference_erosion_mm`]); a host measures on its
+    /// segmentation on the map's grid (the pipeline's `differences`).
+    LateralVentricles,
+}
+
+impl ReferenceRegion {
+    /// SynthSeg's labels of [`Self::LateralVentricles`], ascending.
+    pub const LATERAL_VENTRICLE_LABELS: [i32; 4] = [4, 5, 43, 44];
+
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::LateralVentricles => "lateral-ventricles",
+        }
+    }
+
+    /// The region a set of SynthSeg labels is, in any order.
+    pub fn of_labels(labels: &[i32]) -> Self {
+        let mut l = labels.to_vec();
+        l.sort_unstable();
+        l.dedup();
+        if l == Self::LATERAL_VENTRICLE_LABELS { Self::LateralVentricles } else { Self::Other }
+    }
+}
+
+/// The statistic of a region's susceptibility a [`QsmReference::Region`] reference subtracts
+/// ([`QsmPipelineConfig::reference_statistic`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RegionStatistic {
+    /// The mean over the region.
+    #[default]
+    Mean,
+    /// The median over the region.
+    Median,
+    /// The Gaussian mean of UK Biobank's three-component mixture model
+    /// ([`mixture_csf`](crate::utils::mixture_csf); `Mix_Mod_IDPs_CSF.py`, `bb_QSM_IDPs` l. 74-88,
+    /// pipeline v1.5; rule `ukb.reference-mixture-csf`).
+    MixtureCsf,
+}
+
+impl RegionStatistic {
+    /// Every variant.
+    pub const VARIANTS: [Self; 3] = [Self::Mean, Self::Median, Self::MixtureCsf];
+
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::Median => "median",
+            Self::MixtureCsf => "mixture-csf",
+        }
+    }
+}
+
+/// Where the brain mask comes from ([`MaskingConfig::source`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MaskSource {
+    /// Made from the scan by the mask recipe ([`MaskingConfig::sections`]).
+    #[default]
+    Recipe,
+    /// A mask the host is given with the scan, binarised by [`MaskingConfig::supplied_threshold`]
+    /// and used as it is. UK Biobank masks with its T1 brain mask brought to the SWI
+    /// (`bb_QSM_main` l. 106-155, pipeline v1.5), which it releases as `QSM_mask`; rule
+    /// `ukb.mask-supplied`.
+    Supplied,
+}
+
+impl MaskSource {
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Recipe => "recipe",
+            Self::Supplied => "supplied",
+        }
+    }
+}
+
+/// How a supplied, possibly fractional, mask is made binary ([`MaskingConfig::supplied_threshold`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SuppliedMaskThreshold {
+    /// Voxels above 0.5.
+    #[default]
+    Above0_5,
+    /// Voxels of at least 0.6: UK Biobank's `fslmaths -thr 0.6 -bin` on its fractional T1 mask
+    /// (`UKBiobank_QSM.m` l. 67-69, [`ukb_mask`](crate::fieldmap::ukb_mask); rule
+    /// `ukb.mask-supplied-threshold`). A binary mask is the same either way.
+    AtLeast0_6,
+}
+
+impl SuppliedMaskThreshold {
+    /// Every variant.
+    pub const VARIANTS: [Self; 2] = [Self::Above0_5, Self::AtLeast0_6];
+
+    /// Stable id, as rules and hosts name it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Above0_5 => "above-0.5",
+            Self::AtLeast0_6 => "at-least-0.6",
+        }
+    }
+
+    /// The binary mask: 1 where the value passes, 0 elsewhere (NaN included).
+    pub fn binarise(self, values: &[f64]) -> Vec<u8> {
+        match self {
+            Self::Above0_5 => values.iter().map(|&v| u8::from(v > 0.5)).collect(),
+            Self::AtLeast0_6 => crate::fieldmap::ukb_mask(values),
+        }
+    }
 }
 
 // =========================================================================
@@ -573,6 +822,12 @@ impl MaskSection {
 /// Masking configuration
 #[derive(Clone, Debug)]
 pub struct MaskingConfig {
+    /// Where the brain mask comes from (default [`MaskSource::Recipe`]). The host reads a
+    /// supplied mask; QSM.rs's masking stage makes the recipe's.
+    pub source: MaskSource,
+    /// How a supplied mask is made binary (default [`SuppliedMaskThreshold::Above0_5`]); only
+    /// with [`MaskSource::Supplied`].
+    pub supplied_threshold: SuppliedMaskThreshold,
     pub inhomogeneity_correction: InhomogeneityCorrection,
     /// The geometry N4 is given when [`Self::inhomogeneity_correction`] is N4.
     pub n4_geometry: N4Geometry,
@@ -584,6 +839,8 @@ pub struct MaskingConfig {
 impl Default for MaskingConfig {
     fn default() -> Self {
         Self {
+            source: MaskSource::Recipe,
+            supplied_threshold: SuppliedMaskThreshold::Above0_5,
             inhomogeneity_correction: InhomogeneityCorrection::Makehomogeneous,
             n4_geometry: N4Geometry::Scanner,
             homogeneity_sigma_mm: 7.0,
@@ -607,6 +864,15 @@ impl Default for MaskingConfig {
 /// Field mapping configuration
 #[derive(Clone, Debug)]
 pub struct FieldMappingConfig {
+    /// How the host combines uncombined receive channels before field mapping (default
+    /// [`CoilCombination::Mcpc3ds`]); see [`CoilCombination`].
+    pub coil_combination: CoilCombination,
+    /// How the host brings stored phase into radians (default [`PhaseScaling::Observed`]); see
+    /// [`PhaseScaling`].
+    pub phase_scaling: PhaseScaling,
+    /// Where the host takes the field strength from (default
+    /// [`FieldStrengthSource::CentreFrequency`]); see [`FieldStrengthSource`].
+    pub field_strength_source: FieldStrengthSource,
     pub unwrapping_algorithm: UnwrappingAlgorithm,
     /// Remove the echo-independent phase offset (MCPC-3D-S) before unwrapping multi-echo data
     /// (default true), with any unwrapper. Laplacian unwrapping does not remove it: it leaves
@@ -696,6 +962,9 @@ impl FieldMappingConfig {
 impl Default for FieldMappingConfig {
     fn default() -> Self {
         Self {
+            coil_combination: CoilCombination::Mcpc3ds,
+            phase_scaling: PhaseScaling::Observed,
+            field_strength_source: FieldStrengthSource::CentreFrequency,
             unwrapping_algorithm: UnwrappingAlgorithm::Romeo,
             phase_offset_removal: true,
             phase_offset_sigma_mm: ROMEO_CLI_PHASE_OFFSET_SIGMA_MM,
@@ -1402,6 +1671,18 @@ pub struct QsmPipelineConfig {
     pub bg_removal: BgRemovalConfig,
     pub inversion: InversionConfig,
     pub reference: QsmReference,
+    /// The region a [`QsmReference::Region`] reference is measured on (default
+    /// [`ReferenceRegion::Other`]); only with that reference.
+    pub reference_region: ReferenceRegion,
+    /// The statistic of the region a [`QsmReference::Region`] reference subtracts (default
+    /// [`RegionStatistic::Mean`]); only with that reference.
+    pub reference_statistic: RegionStatistic,
+    /// The radius, in mm, of the sphere a [`QsmReference::Region`] reference's region is eroded by
+    /// before its statistic is measured ([`erode_sphere_mm`](crate::utils::erode_sphere_mm), FSL's
+    /// `-kernel sphere r -ero`); default 0, no erosion. UK Biobank erodes its ventricle mask by
+    /// 1 mm (`bb_QSM_IDPs` l. 56-59, pipeline v1.5; rule `ukb.reference-erosion`). Only with
+    /// that reference.
+    pub reference_erosion_mm: f64,
     /// Reconstruct a QSM for each echo instead of one from the echo-combined field (see
     /// [`super::per_echo`]): each echo's phase is unwrapped and divided by its own echo time
     /// ([`super::per_echo::run_field_mapping_per_echo`]), and background removal, inversion and
@@ -1427,6 +1708,9 @@ impl Default for QsmPipelineConfig {
             bg_removal: BgRemovalConfig::default(),
             inversion: InversionConfig::default(),
             reference: QsmReference::Mean,
+            reference_region: ReferenceRegion::Other,
+            reference_statistic: RegionStatistic::Mean,
+            reference_erosion_mm: 0.0,
             qsm_per_echo: false,
             tukey_window: 0.0,
         }
@@ -2045,5 +2329,43 @@ mod slice_gap_coverage {
                 "EXEMPT names {name}, which no longer exists - stale exemption"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod host_step_tests {
+    use super::*;
+
+    /// A supplied mask is cut above 0.5 by default and at 0.6 and above for UK Biobank; a binary
+    /// mask is the same either way.
+    #[test]
+    fn supplied_mask_thresholds_keep_above_half_or_at_least_six_tenths() {
+        let v = [0.0, 0.5, 0.55, 0.6, 1.0, f64::NAN];
+        assert_eq!(SuppliedMaskThreshold::Above0_5.binarise(&v), vec![0, 0, 1, 1, 1, 0]);
+        assert_eq!(SuppliedMaskThreshold::AtLeast0_6.binarise(&v), vec![0, 0, 0, 1, 1, 0]);
+        let binary = [0.0, 1.0, 1.0, 0.0];
+        assert_eq!(SuppliedMaskThreshold::Above0_5.binarise(&binary), SuppliedMaskThreshold::AtLeast0_6.binarise(&binary));
+    }
+
+    /// The fixed 12-bit range maps rescaled Siemens phase as UK Biobank maps the raw integers; the
+    /// observed range is the default.
+    #[test]
+    fn fixed_12_bit_phase_scaling_is_uk_biobanks() {
+        let raw = [0.0, 2048.0, 4095.0];
+        let mut echoes = vec![raw.iter().map(|r| 2.0 * r - 4096.0).collect::<Vec<f64>>()];
+        PhaseScaling::Fixed12Bit.apply(&mut echoes);
+        for (got, r) in echoes[0].iter().zip(raw) {
+            assert!((got - ((r - 2048.0) / 2048.0) * std::f64::consts::PI).abs() < 1e-15);
+        }
+        assert_eq!(PhaseScaling::default(), PhaseScaling::Observed);
+    }
+
+    /// SynthSeg's lateral and inferior lateral ventricles, in any order, are the lateral
+    /// ventricles; any other label set is another region.
+    #[test]
+    fn the_lateral_ventricles_are_their_four_labels() {
+        assert_eq!(ReferenceRegion::of_labels(&[44, 4, 43, 5]), ReferenceRegion::LateralVentricles);
+        assert_eq!(ReferenceRegion::of_labels(&[4, 5, 14, 15, 43, 44]), ReferenceRegion::Other);
+        assert_eq!(QsmReference::Region.id(), "region");
     }
 }

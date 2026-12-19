@@ -488,14 +488,16 @@ pub fn nan_box_smooth_3d_phase(phase: &[f64], sigma: [f64; 3], mask: &[u8], grid
     (0..n).map(|i| im[i].atan2(re[i])).collect()
 }
 
-/// Result of MCPC-3D-S multi-coil combination ([`mcpc3ds_combine`]).
+/// Result of a multi-coil combination: MCPC-3D-S ([`mcpc3ds_combine`]) or UK Biobank's
+/// ([`ukb_coil_combine`](super::ukb_coil_combine)).
 #[derive(Debug, Clone)]
 pub struct CoilCombinationResult {
     /// Combined phase per echo, wrapped to [-π, π]
     pub phases: Vec<Vec<f64>>,
     /// Combined magnitude per echo: `sqrt(|Σ_c |S_c|² · exp(i(φ_c − po_c))|)`
     pub magnitudes: Vec<Vec<f64>>,
-    /// Mask used for the phase-offset estimation (robust threshold on √|HIP|)
+    /// The mask the HIP was unwrapped in: MCPC-3D-S's robust threshold on √|HIP|, or the mask
+    /// given to UK Biobank's combination
     pub mask: Vec<u8>,
 }
 

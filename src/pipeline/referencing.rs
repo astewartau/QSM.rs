@@ -2,6 +2,10 @@
 //!
 //! Adjusts the susceptibility map by subtracting the mean value
 //! within the mask (mean referencing) or zeroing outside the mask.
+//!
+//! Referencing to a region (the ventricles, from a segmentation) is the host's: it measures a
+//! value on the region and subtracts it. UK Biobank's value, the Gaussian mean of a mixture model
+//! of the ventricles' susceptibility, is [`mixture_csf`](crate::utils::mixture_csf).
 
 use super::config::QsmReference;
 
@@ -9,6 +13,7 @@ use super::config::QsmReference;
 ///
 /// - `Mean`: subtract the mean of masked voxels, zero outside mask
 /// - `None`: zero outside mask only
+/// - `Region`: zero outside mask only; the host subtracts the region's value
 pub fn apply_reference(chi: &[f64], mask: &[u8], method: QsmReference) -> Vec<f64> {
     let n = chi.len();
     let mut result = vec![0.0; n];
@@ -30,7 +35,7 @@ pub fn apply_reference(chi: &[f64], mask: &[u8], method: QsmReference) -> Vec<f6
                 }
             }
         }
-        QsmReference::None => {
+        QsmReference::None | QsmReference::Region => {
             for i in 0..n {
                 if mask[i] > 0 {
                     result[i] = chi[i];

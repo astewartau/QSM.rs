@@ -62,18 +62,48 @@
 //!   `ukb.*` rules follow from it, and STI Suite's GUI rules that UK Biobank departs from are
 //!   scoped out of it. Choosing iLSQR alone still gives STI Suite's (13 Nov 2026, decisions 145,
 //!   146 and 148).
-//! - **UK Biobank's mask is HD-BET's, on purpose.** UK Biobank masks with its T1 structural brain
-//!   mask (BET) registered to the SWI, which a run from the SWI alone does not have. On UK Biobank
-//!   data, HD-BET on the magnitude came closest to that mask among the SWI-only masks: about 3.4 mm
-//!   higher at the brain's inferior edge, and otherwise close. That HD-BET ran in 192×192×96
-//!   sliding windows (step 0.5, no test-time augmentation) on the inhomogeneity-corrected
-//!   magnitude, followed by signal-gated erosion (threshold 0.8, depth cap 5, 1 global erosion,
-//!   bias sigma 12, smallest component 1000), QSMxT's `hd-bet` mask preset of October 2026; the
-//!   preset has since run HD-BET on the whole volume, whose mask was 0.5-1 % smaller, mostly at
-//!   the inferior edge, where the comparison's head-size bias came from. So the pipeline follows
-//!   the measured rules `ukb.mask-hd-bet` and `ukb.mask-hd-bet-window` (the sliding window; in
-//!   [`ReferencePipeline::reasoned`]), its `differences` say so, and
-//!   it runs a deep-learning model ([`ReferencePipeline::models`]) (20 Nov 2026, decision 202).
+//! - **UK Biobank's pipeline is UK Biobank's v1.5, with its own inputs** (Ashley's decision,
+//!   19 Dec 2026; UK Biobank pipeline v1.5, `bb_QSM_pipeline/`, at 0e39a7f). QSM.rs's own choices
+//!   that differ from it are options a host labels as such, never the pipeline's default:
+//!   - *Mask*: UK Biobank's T1 brain mask brought to the SWI with its gradient-distortion
+//!     correction and cut at 0.6 (`bb_QSM_main` l. 106-155, `UKBiobank_QSM.m` l. 67-69;
+//!     [`ukb_mask`](crate::fieldmap::ukb_mask)), which UK Biobank releases as `QSM_mask` and the
+//!     host is given (rules `ukb.mask-supplied`, `ukb.mask-supplied-threshold`;
+//!     [`MaskSource::Supplied`](super::config::MaskSource::Supplied)). On UK Biobank
+//!     data (10 sessions), the pipeline with `QSM_mask` was NRMSE 0.3-0.65 % (r 0.99999) from UK
+//!     Biobank's unreferenced map, and with the T1 mask registered without the distortion
+//!     correction 13-17 % (r 0.985-0.991): the mask was the largest difference. The options:
+//!     HD-BET on the magnitude, for a run with no T1 mask, which came closest to UK Biobank's mask
+//!     of the masks the SWI alone gives (about 3.4 mm higher at the brain's inferior edge,
+//!     otherwise close) in 192×192×96 sliding windows (step 0.5, no test-time augmentation) on the
+//!     inhomogeneity-corrected magnitude, followed by signal-gated erosion (threshold 0.8, depth
+//!     cap 5, 1 global erosion, bias sigma 12, smallest component 1000), rules `ukb.mask-hd-bet`
+//!     (suggested, never preselected) and `ukb.mask-hd-bet-window`; and a robust threshold, which
+//!     gave the same reliability on UK Biobank's repeat scans.
+//!   - *Coil combination*: UK Biobank's own MCPC-3D-S, the HIP unwrapped by PRELUDE in that mask
+//!     (rule `ukb.coil-combination`; [`ukb_coil_combine`](crate::fieldmap::ukb_coil_combine)),
+//!     which needs that mask whoever chooses it (rule `ukb-coil.mask-supplied`, required).
+//!     Option: MriResearchTools' MCPC-3D-S.
+//!   - *Field strength*: the DICOM's nominal `MagneticFieldStrength` (`UKBiobank_QSM.m` l. 151),
+//!     which the host sets as [`ScanMetadata::field_strength`](super::config::ScanMetadata::field_strength)
+//!     (rule `ukb.field-strength-nominal`; [`FieldStrengthSource`](super::config::FieldStrengthSource)),
+//!     so the shared centre-frequency difference ([`DIFFERENCES`]) is not listed for this
+//!     pipeline. Option: the
+//!     centre frequency, which gave χ 3.5-3.6 % larger on UK Biobank data.
+//!   - *Reference*: UK Biobank's released map is χ minus the Gaussian mean of a mixture model of χ
+//!     in its eroded ventricle mask (`bb_QSM_IDPs` l. 16-88;
+//!     [`mixture_csf`](crate::utils::mixture_csf)); the host measures it on the lateral ventricles
+//!     of its segmentation and subtracts it, as referencing to a region is the host's (rules
+//!     `ukb.reference-csf`, `ukb.reference-ventricles`, `ukb.reference-erosion` (the region eroded
+//!     by a 1 mm sphere first, `bb_QSM_IDPs` l. 56-59), `ukb.reference-mixture-csf`;
+//!     [`QsmReference::Region`](super::config::QsmReference::Region)). Option: the ventricles'
+//!     median ([`RegionStatistic::Median`](super::config::RegionStatistic::Median)).
+//!   - *Phase scaling*: the fixed 12-bit range (`UKBiobank_QSM.m` l. 20, 39;
+//!     [`scale_phases_from_range`](super::scale_phases_from_range)), which the host applies when
+//!     it reads the phase (rule `ukb.phase-scaling`;
+//!     [`PhaseScaling::Fixed12Bit`](super::config::PhaseScaling::Fixed12Bit)).
+//!
+//!   The pipeline runs no deep-learning model by default ([`ReferencePipeline::models`]).
 
 use serde::Serialize;
 
@@ -97,7 +127,8 @@ pub struct Difference {
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedDifference {
     pub difference: Difference,
-    /// Ids of the pipelines whose toolbox already does this, so it is no difference there.
+    /// Ids of the pipelines it is no difference for: their toolbox already does this, or their
+    /// host does what the toolbox does (UK Biobank's nominal field strength).
     pub not_for: &'static [&'static str],
 }
 
@@ -121,7 +152,10 @@ pub static DIFFERENCES: &[SharedDifference] = &[
             why: "The centre frequency is the field the scanner actually ran at, while the nominal value can be several per \
                   cent off (Siemens' 3 T systems run at about 2.89 T), and every susceptibility value scales with it.",
         },
-        not_for: &["medi-toolbox", "chi-sep-ilsqr", "chi-sep-medi", "chi-sepnet"],
+        // UK Biobank converts with the DICOM's nominal MagneticFieldStrength (UKBiobank_QSM.m
+        // l. 151), and its pipeline's host does the same (module docs, UK Biobank), so this is no
+        // difference there either.
+        not_for: &["medi-toolbox", "chi-sep-ilsqr", "chi-sep-medi", "chi-sepnet", "uk-biobank"],
     },
 ];
 
@@ -229,13 +263,20 @@ const DECOMPOSE_DIFFERENCES: &[Difference] = &[Difference {
           pads STAR-QSM by 12 voxels and runs V-SHARP with a 25 mm kernel on each echo, is a separate choice of settings.",
 }];
 
-/// UK Biobank's mask (decision 202, module docs, *UK Biobank's mask is HD-BET's, on purpose*).
-const UKB_DIFFERENCES: &[Difference] = &[Difference {
-    what: "The brain mask is HD-BET on the magnitude, in 192×192×96 sliding windows, followed by signal-gated erosion.",
-    why: "UK Biobank masks with its T1 structural brain mask registered to the SWI, which a run from the SWI alone does not \
-          have; on UK Biobank data HD-BET came closest to it of the masks an SWI alone can give (about 3.4 mm higher at the \
-          brain's inferior edge, otherwise close).",
-}];
+/// UK Biobank's deliberate differences (module docs, *UK Biobank's pipeline is UK Biobank's v1.5*):
+/// STI Suite's V-SHARP mask rounding, as for STI Suite's pipelines (its `V_SHARP` is what
+/// `UKBiobank_QSM.m` l. 184 calls; on UK Biobank data the final masks differed by 6-12 voxels),
+/// and the CSF reference's region. UK Biobank measures the CSF value in `T2_FLAIR/lesions/
+/// T1_unbiased_ventmask`, which its BIANCA step makes from the T1 only when the T2 FLAIR is
+/// usable, in T1 space, and does not release (`bb_QSM_IDPs` l. 44-57); a scan without a usable
+/// FLAIR gets no referenced map there.
+const UKB_DIFFERENCES: &[Difference] = &[
+    STI_VSHARP_MASK,
+    Difference {
+        what: "The CSF reference value is measured in the lateral ventricles of the host's segmentation, on the susceptibility map's own grid.",
+        why: "UK Biobank measures it in a ventricle mask that its T2 FLAIR lesion step makes in T1 space and does not release, so a scan without a usable FLAIR scan would get no reference value.",
+    },
+];
 
 /// The catalogue, in the order a host lists it.
 pub static REFERENCE_PIPELINES: &[ReferencePipeline] = &[
@@ -413,29 +454,30 @@ pub static REFERENCE_PIPELINES: &[ReferencePipeline] = &[
     ReferencePipeline {
         id: "uk-biobank",
         name: "UK Biobank",
-        toolbox: "UK Biobank QSM",
-        // The mask is a deliberate difference (UKB_DIFFERENCES, decision 202), not a gap. The gap:
-        // on UK Biobank's own geometry (256×288×48, 0.8×0.8×3 mm, B0 tilt 12–26°, 2 echoes) the
-        // local field after V-SHARP is 0.05–0.08 % NRMSE from STI Suite's and χ 0.28–0.41 %, about
-        // 30–40× QSM-CI's limit on its near-isotropic scan (astewartau/QSM.rs#491).
+        toolbox: "UK Biobank v1.5",
+        // Not a difference but a gap: on UK Biobank's own geometry (256×288×48, 0.8×0.8×3 mm, B0
+        // tilt 12–26°, 2 echoes) the local field after V-SHARP is 0.05–0.08 % NRMSE from STI
+        // Suite's and χ 0.28–0.41 %, about 30–40× QSM-CI's limit on its near-isotropic scan
+        // (astewartau/QSM.rs#491).
         note: Some(
             "On UK Biobank's own scans (3 mm slices, oblique), V-SHARP's local field differs slightly from STI Suite's, \
              which iLSQR amplifies to about 0.3-0.4 % of the susceptibility map.",
         ),
         differences: UKB_DIFFERENCES,
-        use_when: "You want results comparable with UK Biobank's released susceptibility maps, from the SWI scan alone.",
-        citations: &[WANG2022, LI2015, ISENSEE2019],
+        use_when: "You want results comparable with UK Biobank's released susceptibility maps, from its per-channel SWI data and its T1 brain mask on the SWI grid.",
+        citations: &[WANG2022, LI2015, ECKSTEIN2018],
         // Checked on QSM-CI's near-isotropic, non-oblique bridge scan only; a UK Biobank-geometry case
         // (anisotropic, oblique, 2 echoes) is QSMxT/QSM-CI#467.
         qsmci_pair: Some("toolbox-pipeline-ukb"),
         note_issue: Some("astewartau/QSM.rs#491"),
         qsmci_pair_issue: None,
-        based_on: "UK Biobank's QSM pipeline (UKBiobank_QSM.m) · Wang et al. 2022",
+        based_on: "UK Biobank's QSM pipeline v1.5 (UKBiobank_QSM.m) · Wang et al. 2022",
         choose: &[("inversion.algorithm", Choice("ilsqr")), ("bg_removal.ukb_mask_trim", Bool(true))],
         choose_reasons: &["UK Biobank inverts its trimmed local field with STI Suite's iLSQR", "UK Biobank trims its mask to voxels with reliable phase, before and after background removal"],
-        source: "UK Biobank UKBiobank_QSM.m (git.fmrib.ox.ac.uk/cwang/uk_biobank_qsm_pipeline); Wang et al. 2022 Nat. Neurosci.; \
-                 HD-BET in place of its registered T1 brain mask (decision 202)",
-        reasoned: &["ukb.mask-hd-bet", "ukb.mask-hd-bet-window"],
+        source: "UK Biobank pipeline v1.5 bb_QSM_pipeline (UKBiobank_QSM.m, bb_QSM_main, bb_QSM_IDPs, Mix_Mod_IDPs_CSF.py; \
+                 git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5, 0e39a7f); Wang et al. 2022 Nat. Neurosci.; \
+                 the host is given UK Biobank's T1 brain mask on the SWI grid (QSM_mask)",
+        reasoned: &[],
     },
 ];
 
@@ -580,23 +622,25 @@ mod tests {
     }
 
     /// The centre-frequency difference is not listed where the toolbox already takes the centre
-    /// frequency (MEDI, the χ-separation toolbox), and is listed first elsewhere.
+    /// frequency (MEDI, the χ-separation toolbox) or the host takes the toolbox's nominal field
+    /// (UK Biobank), and is listed first elsewhere.
     #[test]
     fn shared_differences_skip_the_pipelines_they_do_not_apply_to() {
         let cf = DIFFERENCES[0].difference;
         assert!(!reference_pipeline("medi-toolbox").unwrap().all_differences().contains(&cf));
-        let ukb = reference_pipeline("uk-biobank").unwrap().all_differences();
-        assert_eq!(ukb.first(), Some(&cf));
-        assert_eq!(ukb.len(), 1 + reference_pipeline("uk-biobank").unwrap().differences.len());
+        let ukb = reference_pipeline("uk-biobank").unwrap();
+        assert_eq!(ukb.all_differences(), ukb.differences.to_vec());
+        let sti = reference_pipeline("sti-suite-ilsqr").unwrap().all_differences();
+        assert_eq!(sti.first(), Some(&cf));
+        assert_eq!(sti.len(), 1 + reference_pipeline("sti-suite-ilsqr").unwrap().differences.len());
     }
 
-    /// The pipelines that run a deep-learning model: χ-sepnet's, and UK Biobank's, which masks
-    /// with HD-BET. The others run none.
+    /// The pipeline that runs a deep-learning model: χ-sepnet's. The others run none; UK
+    /// Biobank's takes its supplied T1 mask, and HD-BET is only an option there.
     #[test]
     fn the_models_a_pipeline_runs() {
         for p in REFERENCE_PIPELINES {
             let want: &[&str] = match p.id {
-                "uk-biobank" => &["hd-bet"],
                 "chi-sepnet" => &["chi-sepnet"],
                 _ => &[],
             };
@@ -621,10 +665,10 @@ mod tests {
         let mut ukb = sti.clone();
         ukb.bg_removal.ukb_mask_trim = true;
         let found = ids(&ukb);
-        for id in ["ukb.unwrap-laplacian", "ukb.echo-weights", "ukb.ilsqr-pad", "ukb.reference-none", "sti.ilsqr-single"] {
+        for id in ["ukb.unwrap-laplacian", "ukb.echo-weights", "ukb.ilsqr-pad", "ukb.coil-combination", "sti.ilsqr-single"] {
             assert!(found.contains(&id), "{id} in {found:?}");
         }
-        for id in ["sti.ilsqr-iterations", "sti.ilsqr-pad", "sti.vsharp-polish-mask", "sti.mask-threshold-gui", "sti.unwrap-unmasked", "sti.echo-weights"] {
+        for id in ["sti.ilsqr-iterations", "sti.ilsqr-pad", "sti.vsharp-polish-mask", "sti.mask-threshold-gui", "sti.unwrap-unmasked", "sti.echo-weights", "sti.reference-none"] {
             assert!(!found.contains(&id), "{id} in {found:?}");
         }
     }

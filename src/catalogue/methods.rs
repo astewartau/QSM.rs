@@ -29,6 +29,10 @@ const FANSI: Reference = Reference {
 const MRI_RESEARCH_TOOLS: Reference = Reference {
     name: "MriResearchTools.jl", version: Some("771eadf"), url: Some("https://github.com/korbinian90/MriResearchTools.jl"),
 };
+const UKB_V15: Reference = Reference {
+    name: "UK Biobank pipeline v1.5 (bb_QSM_pipeline)", version: Some("0e39a7f"),
+    url: Some("https://git.fmrib.ox.ac.uk/falmagro/uk_biobank_pipeline_v_1.5"),
+};
 const QSMART_TOOLBOX: Reference = Reference {
     name: "QSMART toolbox", version: Some("v1.0"), url: Some("https://github.com/wtsyeda/QSMART"),
 };
@@ -151,6 +155,17 @@ pub static METHODS: &[Method] = &[
         citations: &[TUSTISON2010],
         reference: Some(Reference { name: "ANTs", version: None, url: Some("https://github.com/ANTsX/ANTs") }),
         models: &[] },
+    // ---- Coil combination (`CoilCombination`) ----
+    Method { id: "mcpc3ds", stage: CoilCombination, name: "MCPC-3D-S",
+        summary: "Combines the receive channels after removing each channel's phase offset, estimated from the first two echoes.",
+        needs: &[Magnitude, Echoes(2)], skips: &[],
+        citations: &[ECKSTEIN2018],
+        reference: Some(MRI_RESEARCH_TOOLS), models: &[] },
+    Method { id: "ukb", stage: CoilCombination, name: "UK Biobank coil combination",
+        summary: "UK Biobank's MCPC-3D-S: each channel's phase offset is estimated from the first two echoes inside a supplied brain mask, smoothed and removed before the channels are combined.",
+        needs: &[Magnitude, Echoes(2)], skips: &[],
+        citations: &[WANG2022, ECKSTEIN2018],
+        reference: Some(UKB_V15), models: &[] },
     // ---- Phase corrections before unwrapping (`FieldMappingConfig` switches) ----
     Method { id: "mcpc-3d-s", stage: PhaseCorrection, name: "MCPC-3D-S",
         summary: "Estimates the phase at echo time zero from the first two echoes and removes it from every echo.",
@@ -499,6 +514,12 @@ pub static METHODS: &[Method] = &[
         citations: &[BILLOT2023, BILLOT2023PNAS],
         reference: Some(Reference { name: "SynthSeg", version: Some("2a2aa3b"), url: Some("https://github.com/BBillot/SynthSeg") }),
         models: &["synthseg-2.0"] },
+    // ---- Region reference values (host-side region referencing) ----
+    Method { id: "mixture-csf", stage: Referencing, name: "UK Biobank mixture-model CSF value",
+        summary: "UK Biobank's CSF reference: the centre of the Gaussian part of a three-part mixture model fitted to the susceptibility in the ventricles.",
+        needs: &[], skips: &[],
+        citations: &[WANG2022],
+        reference: Some(UKB_V15), models: &[] },
     // ---- Multiple orientations ----
     Method { id: "cosmos", stage: MultiOrientation, name: "COSMOS",
         summary: "Combines field maps acquired with the head in several orientations, so the inversion is well conditioned without regularisation.",

@@ -63,6 +63,20 @@
 //! UK Biobank acquires two echoes: `map` comes from the first, `map2` from the second. With more
 //! echoes, `map2` comes from the last (as QSM-CI's `ukb-qsm` generalises it), so two echoes are
 //! exactly the authors' pipeline.
+//!
+//! # UK Biobank pipeline v1.5's function
+//!
+//! The map ported here is `phasevariance_nonlin_v2.m`. UK Biobank's production pipeline v1.5
+//! (`bb_QSM_pipeline/to_compile/UKBiobank_QSM.m` l. 155-156, at 0e39a7f) calls the earlier
+//! `phasevariance_nonlin(mask, phase, 2)` (`Matlab_Scripts/phasevariance_nonlin.m`), which takes
+//! no voxel size: it hard-codes UK Biobank's 0.8 × 0.8 × 3 mm voxels as blocks of 8 × 8 × 30 fine
+//! points (l. 29-34), needs the in-plane matrix to be a multiple of 8 (l. 8-9), and pads the
+//! volume with `radius` zero slices at each end of the slice axis (l. 11-17) instead of padding to
+//! a multiple of the factors at the end. On UK Biobank's grid (256 × 288 × 48, 0.8 × 0.8 × 3 mm)
+//! the two give identical output: UK Biobank v1.5's whole pipeline run in MATLAB R2023b with
+//! `phasevariance_nonlin_v2` in place of `phasevariance_nonlin` gave the same susceptibility maps to
+//! every digit on 10 UK Biobank sessions. On other grids they differ, and only v2 is defined; this
+//! port is v2, which is the authors' generalisation of v1.
 
 use num_complex::Complex64;
 

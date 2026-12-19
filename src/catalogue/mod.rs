@@ -75,6 +75,9 @@ pub enum Stage {
     /// Receive-field bias correction of the magnitude:
     /// [`InhomogeneityCorrection`](crate::pipeline::InhomogeneityCorrection), except `None`.
     InhomogeneityCorrection,
+    /// Combining uncombined receive channels into one phase and magnitude per echo:
+    /// [`CoilCombination`](crate::pipeline::CoilCombination).
+    CoilCombination,
     /// Phase corrections before unwrapping: MCPC-3D-S phase-offset removal and bipolar
     /// correction ([`FieldMappingConfig`](crate::pipeline::FieldMappingConfig) switches).
     PhaseCorrection,
@@ -103,6 +106,10 @@ pub enum Stage {
     /// Anatomical segmentation: [`SynthSegVersion`](crate::segment::SynthSegVersion), under its
     /// `model_id()`.
     Segmentation,
+    /// The value a susceptibility map is referenced to, measured in a region the host chooses
+    /// (QSM.rs's own whole-mask mean is [`QsmReference`](crate::pipeline::QsmReference)): UK
+    /// Biobank's mixture-model CSF value ([`mixture_csf`](crate::utils::mixture_csf)).
+    Referencing,
     /// Reconstruction from several head orientations
     /// ([`inversion::cosmos`](mod@crate::inversion::cosmos),
     /// [`inversion::sti`](mod@crate::inversion::sti)).
