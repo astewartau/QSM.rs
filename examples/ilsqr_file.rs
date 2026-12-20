@@ -6,9 +6,11 @@
 //! (H = B0 direction in voxel axes; pad_mm = STI's 'padsize', default 6 as in STI; UK Biobank uses 64)
 //!
 //! Prints the time per stage, the FFT count and how both LSQR solves ended. With
-//! `ILSQR_RAW=<path>` it also writes χ and the initial solution (ppm, f64, little-endian, χ
-//! first) for bit-level comparisons, since the NIfTI output may be single precision.
-use qsm_core::inversion::{ilsqr_traced, IlsqrParams};
+//! `ILSQR_RAW=<path>` it also writes χ, the initial solution, the FastQSM prior and the
+//! streaking artefact (ppm, f64, little-endian, in that order) for stage-by-stage comparisons,
+//! since the NIfTI output may be single precision. `ILSQR_PRECISION=single` runs the solves in
+//! STI's single precision ([`IlsqrPrecision::Single`]; the default is double).
+use qsm_core::inversion::{ilsqr_traced, IlsqrParams, IlsqrPrecision};
 use qsm_core::io::{read_nifti_file, save_nifti_to_file};
 use qsm_core::Grid;
 use std::path::Path;
@@ -30,7 +32,10 @@ fn main() {
     if a.len() == 10 {
         params.pad_mm = num(9);
     }
-    let ((chi, _, _, x0), tr) = ilsqr_traced(&f.data, &mask, &grid, h, &params, |_, _| {});
+    if std::env::var("ILSQR_PRECISION").as_deref() == Ok("single") {
+        params.precision = IlsqrPrecision::Single;
+    }
+    let ((chi, sa, fq, x0), tr) = ilsqr_traced(&f.data, &mask, &grid, h, &params, |_, _| {});
     let to_ppm = 1.0 / (2.0 * std::f64::consts::PI * 42.575 * b0 * te * 1e-3);
     let chi: Vec<f64> = chi.iter().map(|v| v * to_ppm).collect();
     eprintln!("ilsqr: {:?} vs {:?} (pad {} mm, padded {:?}), {:.2}s", f.dims, f.voxel_size, params.pad_mm, tr.dims, t.elapsed().as_secs_f64());
@@ -42,7 +47,8 @@ fn main() {
         eprintln!("  solve {}: flag {} iter {} relres {:.17e}", i + 1, o.flag, o.iter, o.relres);
     }
     if let Ok(raw) = std::env::var("ILSQR_RAW") {
-        let bytes: Vec<u8> = chi.iter().chain(x0.iter().map(|v| v * to_ppm).collect::<Vec<_>>().iter()).flat_map(|v| v.to_le_bytes()).collect();
+        let ppm = |v: &[f64]| v.iter().map(|x| x * to_ppm).collect::<Vec<f64>>();
+        let bytes: Vec<u8> = chi.iter().chain(&ppm(&x0)).chain(&ppm(&fq)).chain(&ppm(&sa)).flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(&raw, bytes).expect("write raw");
     }
     save_nifti_to_file(Path::new(&a[3]), &chi, f.dims, f.voxel_size, &f.affine).expect("write chi");
