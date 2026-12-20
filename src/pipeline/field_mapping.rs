@@ -126,7 +126,9 @@ use crate::utils::B0WeightType;
 /// not again after it; rule `ukb.no-phase-offset-removal`) reproduces the UK Biobank QSM pipeline's field map: STI Suite's `MRPhaseUnwrap(mask .* φ)`
 /// per echo, then `Σ Wφ / Σ W·TE` with `W = TE·exp(−TE/T2*)`. It matches up to a global
 /// constant (each echo's masked mean is removed before combining, see the direct path below),
-/// to ≈1e-14 rad in the combined phase on in-vivo two-echo data.
+/// to ≈1e-14 rad in the combined phase on in-vivo two-echo data. With
+/// [`FieldMappingConfig::laplacian_keep_outside`] (UK Biobank's pipeline) the constant is
+/// MRPhaseUnwrap's too, so the two fields are equal.
 ///
 /// ```
 /// use qsm_core::pipeline::{B0EstimationMethod, FieldMappingConfig, UnwrappingAlgorithm};
@@ -594,15 +596,11 @@ fn field_mapping_direct(
         B0EstimationMethod::WeightedAvg { weighting } => {
             let grid = crate::Grid::new(nx, ny, nz, vsx, vsy, vsz);
             let b0_hz = if keeps_outside(config) {
-                // Each echo's constant (its mean inside the mask) removed everywhere, so the field
-                // outside stays continuous with the field inside; combined at every voxel.
-                for u in unwrapped.iter_mut() {
-                    let (sum, n) = u.iter().zip(mask).filter(|(_, &m)| m != 0).fold((0.0, 0usize), |(s, n), (&v, _)| (s + v, n + 1));
-                    if n > 0 {
-                        let mean = sum / n as f64;
-                        u.iter_mut().for_each(|v| *v -= mean);
-                    }
-                }
+                // UK Biobank's field as it is: each echo keeps the constant its Poisson solve
+                // leaves (DC → 0 on the padded volume, as STI Suite's MRPhaseUnwrap), combined at
+                // every voxel. V_SHARP's 1 mm resampling blends the field with its zero crop margin
+                // where the mask reaches the volume's first or last slices, so the constant is not
+                // removed there; see FieldMappingConfig::laplacian_keep_outside.
                 let everywhere = region.keep(mask);
                 crate::utils::calculate_b0_weighted(&unwrapped, mag_slices, tes, everywhere, *weighting, &grid)
             } else {
@@ -1290,8 +1288,9 @@ mod tests {
         assert!(got.iter().zip(&mask).all(|(&f, &k)| k != 0 || f == 0.0));
     }
 
-    /// Keeping the field outside the mask (UK Biobank) leaves it unchanged inside and continues
-    /// it outside; only with a weighted mean.
+    /// Keeping the field outside the mask (UK Biobank) leaves it unchanged inside, but for the
+    /// constant it keeps (MRPhaseUnwrap's, not each echo's masked mean removed), and continues it
+    /// outside; only with a weighted mean.
     #[test]
     fn laplacian_keep_outside_keeps_the_same_field_and_continues_it() {
         let meta = make_test_metadata(3);
@@ -1311,9 +1310,10 @@ mod tests {
         let keep = FieldMappingConfig { laplacian_keep_outside: true, ..base.clone() };
         let inside = run_field_mapping(&p, None, &mask, &meta, &base, &mut |_, _| {}).unwrap();
         let everywhere = run_field_mapping(&p, None, &mask, &meta, &keep, &mut |_, _| {}).unwrap();
+        let c = everywhere.b0_field_ppm[100] - inside.b0_field_ppm[100];
         for l in 0..n {
             if mask[l] != 0 {
-                assert!((inside.b0_field_ppm[l] - everywhere.b0_field_ppm[l]).abs() < 1e-12, "voxel {l}");
+                assert!((everywhere.b0_field_ppm[l] - inside.b0_field_ppm[l] - c).abs() < 1e-12, "voxel {l}");
             }
         }
         assert!(everywhere.b0_field_ppm.iter().zip(&mask).any(|(&f, &k)| k == 0 && f != 0.0));
@@ -2120,6 +2120,31 @@ mod tests {
         let c = masked_mean(&d, &mask);
         let dev = d.iter().zip(&mask).filter(|(_, &m)| m != 0).map(|(v, _)| (v - c).abs()).fold(0.0, f64::max);
         assert!(dev < 1e-12, "not a constant offset: {dev}");
+    }
+
+    #[test]
+    fn keep_outside_is_ukb_with_its_constant() {
+        // With laplacian_keep_outside (UK Biobank's pipeline) the field is UK Biobank's exactly,
+        // MRPhaseUnwrap's constant included: V_SHARP does not remove a constant at the volume's
+        // end slices (astewartau/QSM.rs#491).
+        let tes = [0.00942, 0.0197];
+        let meta = meta_n(&tes);
+        let (ph, mg) = echoes(&tes, omega_cos, 0.4);
+        let mask = sphere_mask();
+        let fft = LaplacianSolver::Fft { pad: [8; 3] };
+        let cfg = FieldMappingConfig {
+            unwrapping_algorithm: UnwrappingAlgorithm::Laplacian,
+            phase_offset_removal: false,
+            laplacian_solver: fft,
+            laplacian_keep_outside: true,
+            b0_estimation: B0EstimationMethod::WeightedAvg { weighting: B0WeightType::assumed_decay_default() },
+            ..Default::default()
+        };
+        let got = run_field_mapping(&refs(&ph), Some(&refs(&mg)), &mask, &meta, &cfg, &mut |_, _| {})
+            .unwrap().b0_field_ppm;
+        let ukb = ukb_assumed_decay(&masked_unwrap(&ph, &mask, fft), &tes, &mask, 0.040, 3.0);
+        assert!(max_abs_diff(&got, &ukb, &mask) < 1e-12);
+        assert!(masked_mean(&ukb, &mask).abs() > 1e-6, "the test needs a field whose masked mean is not 0");
     }
 
     #[test]
