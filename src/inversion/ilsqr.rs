@@ -63,6 +63,25 @@
 //! precision). LSQR stopped after a fixed number of iterations amplifies rounding, though, so
 //! on small noisy volumes only single precision follows STI (below: 0.17 % against 10.4 %).
 //!
+//! **UK Biobank geometry** (astewartau/QSM.rs#519; 256×288×48 at 0.7986×0.7986×3 mm, B0 tilted
+//! 12–26°, `pad_mm` 64, single precision). Given STI's own local field and mask, χ is 0.015 %
+//! (a synthetic case: Shi et al. 2022 subject 1 through qsm-forward, QSMxT/QSM-CI's
+//! `ukb-geometry`), 0.093 % and 0.18 % (two UK Biobank sessions) from STI's `QSM_iLSQR` in
+//! licensed MATLAB R2023b. The initial solve and FastQSM agree with STI's (to 1e-5 and 1e-15).
+//! The difference is the artefact solve. Run for 100 iterations far from convergence (relres
+//! 0.55–0.66), its single-precision LSQR loses orthogonality late in the solve, and its iterates
+//! go through bursts in which a one-ulp change of the input moves them by up to 1e-3. A numpy
+//! re-implementation of the same solve, given this port's own inputs bit for bit, bursts the
+//! same way at other iterations. Which phase iteration 100 lands in is decided by rounding, and
+//! STI's lands in a calm one where this port's does not: STI's χ moves 0.0005–0.0075 % under the
+//! perturbation, this port's 0.007–0.13 %. Checked and not the cause: the FFT (the same with f64
+//! transforms), norm accumulation (MATLAB's single `norm` is correctly rounded, as
+//! `cnorm32` is), the LSQR iteration (R2023b `lsqr.m` line by line), the cone mask, the
+//! gradient weights and the right-hand side (bit-identical to numpy's). Matching it would mean
+//! reproducing MATLAB's rounding operation by operation, so the port is left as it is; double
+//! precision is stable (1e-6) but 0.11 % from STI there, since STI's result is its own
+//! single-precision path.
+//!
 //! # Agreement with STI Suite
 //!
 //! `tests/ilsqr_sti_parity.rs` (measured 2026-10-30; re-measured 2026-11-02 after the dipole
