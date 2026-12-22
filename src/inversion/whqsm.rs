@@ -82,6 +82,17 @@
 //! of that cell (XSIM 0.442). `newton_guard: false` ([`WhQsmParams::newton_guard`]) gives
 //! `WH_nlTV.m`'s unguarded step for parity.
 //!
+//! # mu2
+//! `WH_nlTV.m` builds the χ update as `(mu*div + conj(K).*fft(z2 - s2 - phi_h)) ./ (eps +
+//! mu2*|K|^2 + mu*EE2)` (l. 224-225, 93044a3): the denominator has `mu2`, the data term in the
+//! numerator does not. ADMM's χ step needs it in both, as FANSI's `nlTV.m` has it, and as
+//! [`super::fansi`], L1-QSM and HD-QSM have it here. Without it `mu2`, an ADMM penalty, changes
+//! the answer: in a numpy transcription (32³ noise-free sphere, 300 iterations) the slope of χ
+//! against the truth was 0.988 at `mu2` 1, 0.288 at 2, 0.043 at 5, and the solve diverged at
+//! 0.5; with the factor it was 0.982 to 0.994 for all four. The port has the factor (CONTRIBUTING
+//! principle 3). At the default `mu2` = 1 the two are the same bit for bit, so the parity runs
+//! below are unaffected.
+//!
 //! # Finite differences
 //! As in `WH_nlTV.m`, the gradient and Laplacian are unit-spacing differences whatever the
 //! voxel size; only the dipole kernel uses it.
@@ -193,7 +204,9 @@ pub struct WhQsmParams {
     /// ADMM penalty for the TV splitting (mu). Default 2e-2, `WH_nlTV.m`'s default 100·alpha1;
     /// the one-echo rule keeps that pairing (see [`alpha1`](Self::alpha1)).
     pub mu1: f64,
-    /// ADMM penalty for the data-fidelity splitting.
+    /// ADMM penalty for the data-fidelity splitting. Default 1, `WH_nlTV.m`'s default
+    /// (l. 53-57). It does not change the solution, only how fast ADMM reaches it (see the
+    /// module docs, *mu2*).
     pub mu2: f64,
     /// Weak-harmonic ROI penalty (constrains the harmonic field inside the mask). Default 150,
     /// `WH_nlTV.m`'s own default. FANSI's demo (`script_DICOM_Philips.m` l. 432-433) sets
@@ -426,7 +439,8 @@ pub fn whqsm(
         for i in 0..n {
             // Minus on the gradient term: adjoint of crate `fgrad` is `-bdiv` (matches
             // QSM.rs TV-ADMM). `+bdiv` doubles the effective regularization. See fansi.rs.
-            let num = -mu * cbuf[i] + k[i] * fx[i];
+            // `mu2 *`: not in `WH_nlTV.m:224` (see the module docs, *mu2*).
+            let num = -mu * cbuf[i] + mu2 * k[i] * fx[i];
             // Guard the dipole null-space (DC/singular bins): x_denom -> ~0 there
             // (both dipole kernel and Laplacian vanish). Zero it instead of
             // dividing FFT round-off by ~1e-30, which blows up and (via the
@@ -719,6 +733,33 @@ mod tests {
 
     fn max_abs(v: &[f64]) -> f64 {
         v.iter().fold(0.0f64, |a, &x| if x.is_finite() { a.max(x.abs()) } else { f64::INFINITY })
+    }
+
+    #[test]
+    fn mu2_does_not_change_the_answer() {
+        // A susceptible cube's field; mu2 is an ADMM penalty, so the map should not depend on it.
+        let n = 16;
+        let grid = Grid::new(n, n, n, 1.0, 1.0, 1.0);
+        let chi_true: Vec<f64> = (0..n * n * n)
+            .map(|i| {
+                let (x, y, z) = (i % n, (i / n) % n, i / n / n);
+                if (6..10).contains(&x) && (6..10).contains(&y) && (6..10).contains(&z) { 0.1 } else { 0.0 }
+            })
+            .collect();
+        let kernel = crate::kernels::dipole::dipole_kernel(&grid, (0.0, 0.0, 1.0));
+        let mut spec = crate::fft::fft3d_real(&chi_true, n, n, n);
+        for (s, &k) in spec.iter_mut().zip(&kernel) { *s *= k; }
+        let field = crate::fft::ifft3d_real(&spec, n, n, n);
+        let run = |mu2: f64| {
+            let p = WhQsmParams { b0: 3.0, echo_times: vec![0.02], mu2, max_iter: 100, ..Default::default() };
+            whqsm(&field, &vec![1u8; n * n * n], None, &grid, (0.0, 0.0, 1.0), &p, |_, _| {})
+        };
+        let (one, two) = (run(1.0), run(2.0));
+        let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let diff: Vec<f64> = one.iter().zip(&two).map(|(a, b)| a - b).collect();
+        let rel = norm(&diff) / norm(&one);
+        assert!(norm(&one) > 0.1 * norm(&chi_true), "mu2 = 1 should recover the cube");
+        assert!(rel < 0.1, "mu2 = 2 moved the map by {:.1} % of its norm", 100.0 * rel);
     }
 
     #[test]
