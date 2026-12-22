@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{cache_dir, cache_path, resolve_local, sha256_hex, ModelSpec, WeightFile};
+use super::{cache_dir, cache_path, model_dir_path, sha256_hex, ModelSpec, WeightFile};
 
 /// Error from resolving or downloading model weights.
 #[derive(Debug)]
@@ -61,22 +61,36 @@ pub fn ensure_file(model_id: &str, file: &WeightFile) -> Result<PathBuf, Downloa
 /// total)` (bytes). `total` is the registry-declared size ([`WeightFile::bytes`]),
 /// falling back to the response `Content-Length`. Not called on a cache hit.
 ///
-/// Resolution: `$QSM_MODEL_DIR` / cache hit (checksum-validated) → return;
-/// otherwise download from [`WeightFile::url`], verify, and cache.
+/// Resolution: a file in `$QSM_MODEL_DIR` is returned as it is (with a line on stderr when its
+/// SHA-256 is not the registry's: the user chose it); a cache hit is returned when its SHA-256
+/// matches; otherwise download from [`WeightFile::url`], verify, and cache.
 pub fn ensure_file_with_progress(
     model_id: &str,
     file: &WeightFile,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, DownloadError> {
-    // 1. Local override or a good cache entry.
-    if let Some(path) = resolve_local(file) {
-        if file.sha256.is_empty() || checksum_ok(&path, file.sha256)? {
-            return Ok(path);
+    // 1. The user's own file, used as it is.
+    if let Some(path) = model_dir_path(file) {
+        if !file.sha256.is_empty() {
+            let got = sha256_hex(&fs::read(&path)?);
+            if got != file.sha256 {
+                eprintln!(
+                    "qsm-core: using {} from $QSM_MODEL_DIR for model '{model_id}'; its SHA-256 is \
+                     {got}, not the registry's {}",
+                    path.display(),
+                    file.sha256
+                );
+            }
         }
-        // A cached file with the wrong hash is stale — re-fetch it.
+        return Ok(path);
+    }
+    // 2. A good cache entry; one with the wrong hash is damaged or stale, so re-fetch it.
+    let cached = cache_path(file);
+    if cached.is_file() && (file.sha256.is_empty() || checksum_ok(&cached, file.sha256)?) {
+        return Ok(cached);
     }
 
-    // 2. Must have a URL to fetch.
+    // 3. Must have a URL to fetch.
     if file.url.is_empty() {
         return Err(DownloadError::NotHosted {
             model: model_id.to_string(),
@@ -86,7 +100,7 @@ pub fn ensure_file_with_progress(
 
     let bytes = http_get(file.url, file.bytes, on_progress)?;
 
-    // 3. Verify before trusting.
+    // 4. Verify before trusting.
     if !file.sha256.is_empty() {
         let got = sha256_hex(&bytes);
         if got != file.sha256 {
@@ -98,7 +112,7 @@ pub fn ensure_file_with_progress(
         }
     }
 
-    // 4. Write atomically into the cache.
+    // 5. Write atomically into the cache.
     write_cached(file, &bytes)
 }
 
