@@ -20,20 +20,25 @@ their pin. No downstream workarounds. Every issue names its owner (`owner: QSM.r
 
 1. **Ports are the original algorithm.** A port reproduces the authors' paper *and* their code.
    Which reference to follow:
-   - the authors' published code, in any language;
-   - otherwise one designated implementation per family (e.g. QSM.jl for SHARP, iSMV, TKD, TSVD,
-     Tikhonov, TV, RTS, NLTV), with the alternatives' values noted in the module docs.
+   - the authors' published code, in any language (e.g. iSMV follows its authors' lab's
+     `iSMV.m` together with Wen et al. 2014);
+   - otherwise one designated implementation per family (e.g. QSM.jl for TKD, TSVD, Tikhonov,
+     TV, NLTV; for SHARP, whose authors published no code, Tian Liu's `SHARP.m` as SEPIA runs
+     it), with the alternatives' values noted in the module docs.
 
-   Third-party reimplementations are not the original. If information is missing, ask the
-   authors rather than invent a substitute.
+   Third-party reimplementations are not the original. If information is missing (an
+   unreleased solver, an unstated normalisation), stop and ask the maintainer to request it
+   from the authors; never invent a substitute.
 2. **Algorithm vs tuning.** A different solver, model or pipeline structure is a different
    algorithm. A different tolerance, iteration count or threshold is tuning. The algorithm must
    match the original, and with matched parameters so must the output.
 3. **Deviations.** An unequivocal improvement (e.g. padding odd axes so a kernel does not
    diverge) becomes the default, and the original behaviour stays available as an option for
    parity. Where the original has a bug or a weaker choice, the better-reasoned behaviour is the
-   default. A trade-off is an option, not the default. Performance work must not change what
-   the algorithm is.
+   default (e.g. γ̄ = 42.576 MHz/T from `crate::constants`, within 1e-5 of CODATA's shielded-proton
+   value, where FANSI's scripts use 42.58). Say so in the PR body whenever a default departs from
+   the original, so the maintainer can decide. A trade-off is an option, not the default.
+   Performance work must not change what the algorithm is.
 4. **Take the reference's inputs.** If the reference uses magnitude, per-echo data, noise maps or
    scan parameters, require them; do not make them optional with a weaker fallback.
 5. **Defaults are the reference's** (what users of the reference actually run), unless a
@@ -50,6 +55,33 @@ their pin. No downstream workarounds. Every issue names its owner (`owner: QSM.r
 9. **Same bits on every target.** Native and WASM give the same output.
 10. **Judge by XSIM first, in context.** A marginal XSIM gain with a much worse NRMSE can be
     worse overall; report both.
+
+## Changing defaults
+
+Every port starts as a parity-checked match of its original (or, without reference code, a
+faithful implementation of the paper), and the parity checks should catch a deviation before a
+release. When a method gets worse after a change, in reproducibility (agreement between scanners
+on travelling-head data) or in accuracy (the QSM Challenge 2016 and 2019 simulations):
+
+1. First ask whether a parity issue is hiding, or whether tuning a parameter fixes it. Check the
+   simulation scores too, not only reproducibility.
+2. Prefer tuning to an algorithm change. Change the algorithm only for an unequivocal
+   improvement (Principle 3); check that parity still holds afterwards, and if it does not, keep
+   the old behaviour as an option.
+3. A tuned value that clearly improves both reproducibility and accuracy becomes a `Recommended`
+   rule. One that improves one and does not clearly worsen the other is recommended only when the
+   reason for it is well argued; otherwise it is at most `Suggested`. One that worsens both is not
+   offered.
+4. Better images come before more reproducible but worse ones (the reason the rule
+   `pdf.cg-iterations` still recommends 300 CG iterations, although scanners agree less at 300
+   than at 30).
+5. A new default needs gains on both the 2016 and the 2019 simulation, judged by XSIM first
+   (Principle 10); a gain on one dataset is not enough.
+6. A default that departs from these rules says so in the method's docs, with the measurement
+   behind it.
+
+The aim is results that become more accurate and more reproducible while staying as faithful to
+the original as possible and passing parity.
 
 ## Code conventions
 
@@ -71,7 +103,9 @@ their pin. No downstream workarounds. Every issue names its owner (`owner: QSM.r
 - Algorithm paths use no `Instant`, threads or file system (they panic on wasm32). Values that
   feed a discrete decision use `utils::portable_math`. Parallel reductions are deterministic.
 - Deep-learning weights are never vendored: each model is a `ModelSpec` in
-  `src/models/registry.rs` with URL and SHA-256.
+  `src/models/registry.rs` with URL and SHA-256. The URLs point at the hosting repository's
+  `main`, so replacing a hosted file breaks the checksum of every released version that names
+  it: publish changed weights under a new file name.
 - Dependencies are pure Rust and build for wasm32; licences go in `THIRD_PARTY_NOTICES.md`.
 - The code is not rustfmt-clean. Do not reformat code you are not changing. Clippy with
   `-D warnings` is a CI gate.
@@ -109,7 +143,8 @@ Its module docs are the specification. In short:
   QSMART, UK Biobank, ...) are their starting method choices plus the `Reference` rules those
   choices trigger (and any reasoned rules listed with the pipeline), so the pipelines and the
   rules cannot disagree. A deliberate difference from the toolbox goes in its `differences`,
-  with its reason; a gap still to close, in its `note`, with its issue. Never claim a pipeline
+  with its reason; a gap still to close, in its `note`, with its issue. A quirk of the toolbox
+  is copied only when parity shows it changes the result. Never claim a pipeline
   reproduces its toolbox: its `qsmci_pair` names the QSM-CI pair that measures that.
 
 ## Tests
