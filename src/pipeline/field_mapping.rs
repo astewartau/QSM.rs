@@ -108,7 +108,7 @@ use crate::utils::B0WeightType;
 ///
 /// # Arguments
 /// * `phases` - Per-echo wrapped phase arrays (in [-pi, pi])
-/// * `magnitudes` - Per-echo magnitude arrays (optional; uniform weights if None)
+/// * `magnitudes` - Per-echo magnitude arrays, one per phase echo (optional; uniform weights if None)
 /// * `mask` - Binary brain mask
 /// * `metadata` - Scan metadata (dims, voxel size, echo times in seconds, field strength)
 /// * `config` - Field mapping configuration
@@ -206,6 +206,15 @@ pub fn run_field_mapping(
             got: metadata.echo_times.len(),
         });
     }
+    if let Some(mags) = magnitudes {
+        if mags.len() != n_echoes {
+            return Err(PipelineError::InvalidInput(format!(
+                "{} magnitude images for {n_echoes} phase echoes: give a magnitude for every echo \
+                 or for none",
+                mags.len()
+            )));
+        }
+    }
     for (i, p) in phases.iter().enumerate() {
         if p.len() != n_voxels {
             return Err(PipelineError::DimensionMismatch {
@@ -214,7 +223,7 @@ pub fn run_field_mapping(
             });
         }
         if let Some(mags) = magnitudes {
-            if i < mags.len() && mags[i].len() != n_voxels {
+            if mags[i].len() != n_voxels {
                 return Err(PipelineError::DimensionMismatch {
                     expected: n_voxels,
                     got: mags[i].len(),
@@ -1510,6 +1519,21 @@ mod tests {
         let config = FieldMappingConfig::default();
         let r = run_field_mapping(&phase_refs, Some(&mag_refs), &mask, &meta, &config, &mut |_, _| {}).unwrap();
         assert!(r.complex_fit.is_none());
+    }
+
+    #[test]
+    fn a_magnitude_for_some_echoes_only_is_refused() {
+        let meta = make_test_metadata(3);
+        let n = 8 * 8 * 8;
+        let mask = vec![1u8; n];
+        let (p, m) = (vec![0.1; n], vec![1.0; n]);
+        let phases: Vec<&[f64]> = vec![&p, &p, &p];
+        let mags: Vec<&[f64]> = vec![&m, &m];
+        let got = run_field_mapping(&phases, Some(&mags), &mask, &meta, &FieldMappingConfig::default(), &mut |_, _| {});
+        assert!(
+            matches!(&got, Err(PipelineError::InvalidInput(msg)) if msg.contains("2 magnitude images for 3 phase echoes")),
+            "{:?}", got.err()
+        );
     }
 
     #[test]
