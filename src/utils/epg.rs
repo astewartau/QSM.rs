@@ -264,6 +264,12 @@ pub const EPG_TE_TOLERANCE_S: f64 = 1e-4;
 /// searched (a T2-only fit). This keeps EPG's stimulated-echo bias correction
 /// while removing the free B1 parameter that overfits noise at low SNR.
 ///
+/// A refocusing flip of `b1·180°` and one of `(2 − b1)·180°` give the same echo magnitudes (the
+/// second is the first about the same axis, in the opposite sense), so a map value above 1 is
+/// folded to `1 − |1 − b1|` before snapping: 1.2 is fitted as 0.8. Measured maps run above 1 in
+/// the centre of the head, and snapping 1.2 to the grid's 1.0 instead fitted a perfect pulse
+/// (16 echoes 10 ms apart, true R2 12.5 Hz: 11.6 Hz from a map of 1.2, 12.4 Hz with no map).
+///
 /// # Arguments
 /// * `magnitude` - MESE magnitude, flattened `[v0_e0, v0_e1, ..., v1_e0, ...]`
 ///   (row-major `(n_voxels, n_echoes)`)
@@ -276,7 +282,7 @@ pub const EPG_TE_TOLERANCE_S: f64 = 1e-4;
 ///
 /// # Returns
 /// `(r2_map, b1_map)` - R2 in Hz and the B1 (refocusing efficiency) used per
-/// voxel — fitted, or the snapped input when `b1_map` was given — both
+/// voxel — fitted, or the folded and snapped input when `b1_map` was given — both
 /// `[nx*ny*nz]`.
 ///
 /// # Errors
@@ -286,7 +292,9 @@ pub const EPG_TE_TOLERANCE_S: f64 = 1e-4;
 ///   train with echoes at `n·ESP`; a train that starts elsewhere has a different first
 ///   interval, and fitting it against this dictionary gives a wrong R2 rather than a noisy one;
 /// - an empty dictionary (`params` grids with no usable `(T2, B1)` pair);
-/// - `magnitude`/`mask`/`b1_map` lengths inconsistent with `grid`.
+/// - `magnitude`/`mask`/`b1_map` lengths inconsistent with `grid`;
+/// - a `b1_map` value in the mask that is not finite or lies outside 0 to 2 (a map in percent,
+///   80 to 120, is the common case).
 pub fn r2_epg(
     magnitude: &[f64],
     mask: &[u8],
@@ -307,6 +315,13 @@ pub fn r2_epg(
     check_len("mask", mask.len(), n_voxels)?;
     if let Some(b1) = b1_map {
         check_len("b1_map", b1.len(), n_voxels)?;
+        if let Some(v) = (0..n_voxels).find(|&v| mask[v] != 0 && !(0.0..=2.0).contains(&b1[v])) {
+            return Err(InputError(format!(
+                "b1_map is a refocusing efficiency (1 = the nominal 180°), so it must be finite and \
+                 within 0 to 2; voxel {v} in the mask is {} (a map in percent needs dividing by 100)",
+                b1[v]
+            )));
+        }
     }
 
     // Sort echoes by time and require (approximately) uniform spacing.
@@ -369,12 +384,13 @@ pub fn r2_epg(
             // With a known B1, restrict the search to the nearest B1 column.
             let groups: &[Vec<DictAtom>] = match b1_map {
                 Some(b1) => {
+                    let b1_folded = 1.0 - (1.0 - b1[v]).abs();
                     let gi = params
                         .b1_grid
                         .iter()
                         .enumerate()
                         .min_by(|(_, a), (_, b)| {
-                            (*a - b1[v]).abs().partial_cmp(&(*b - b1[v]).abs()).unwrap()
+                            (*a - b1_folded).abs().partial_cmp(&(*b - b1_folded).abs()).unwrap()
                         })
                         .map(|(i, _)| i)
                         .unwrap();
@@ -709,6 +725,40 @@ mod tests {
             err_wrong * 100.0,
             r2_true
         );
+    }
+
+    #[test]
+    fn b1_map_above_one_is_fitted_as_its_equivalent_below_one() {
+        // 1.2 × 180° gives the same echo magnitudes as 0.8 × 180°.
+        let (t2_true, t1, esp, n) = (0.080, 1.2, 0.010, 16);
+        let te: Vec<f64> = (1..=n).map(|k| k as f64 * esp).collect();
+        let a = epg_cpmg_echoes(t2_true, t1, 1.2, esp, n);
+        let b = epg_cpmg_echoes(t2_true, t1, 0.8, esp, n);
+        for (x, y) in a.iter().zip(&b) { assert!((x - y).abs() < 1e-12); }
+
+        let mag: Vec<f64> = a.iter().map(|&v| v * 850.0).collect();
+        let grid = Grid::new(1, 1, 1, 1.0, 1.0, 1.0);
+        let params = R2EpgParams::default();
+        let (r2_high, b1_high) = r2_epg(&mag, &[1], &te, &grid, &params, Some(&[1.2])).unwrap();
+        let (r2_low, _) = r2_epg(&mag, &[1], &te, &grid, &params, Some(&[0.8])).unwrap();
+        assert_eq!(r2_high[0], r2_low[0]);
+        assert!((b1_high[0] - 0.8).abs() < 1e-12, "B1 1.2 should be used as 0.8, got {}", b1_high[0]);
+        assert!((r2_high[0] - 1.0 / t2_true).abs() < 0.06 / t2_true, "R2 {}", r2_high[0]);
+    }
+
+    #[test]
+    fn b1_map_must_be_a_finite_efficiency() {
+        let (esp, n) = (0.010, 10);
+        let te: Vec<f64> = (1..=n).map(|k| k as f64 * esp).collect();
+        let mag: Vec<f64> = epg_cpmg_echoes(0.07, 1.2, 0.9, esp, n).iter().map(|&v| v * 850.0).collect();
+        let grid = Grid::new(1, 1, 1, 1.0, 1.0, 1.0);
+        let params = R2EpgParams::default();
+        for bad in [f64::NAN, f64::INFINITY, 95.0, -0.1] {
+            let err = r2_epg(&mag, &[1], &te, &grid, &params, Some(&[bad])).unwrap_err();
+            assert!(err.0.contains("b1_map") && err.0.contains("within 0 to 2"), "{bad}: {}", err.0);
+        }
+        // Outside the mask the value is not used.
+        assert!(r2_epg(&mag, &[0], &te, &grid, &params, Some(&[f64::NAN])).is_ok());
     }
 
     #[test]
