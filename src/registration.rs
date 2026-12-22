@@ -467,6 +467,7 @@ pub fn register_rigid(
             min_overlap: params.min_overlap,
             evaluations: 0,
             budget: params.max_evaluations.saturating_sub(evaluations),
+            best_seen: None,
         };
         // Coarse levels get proportionally bigger first steps: one voxel there is `factor`
         // voxels here, and the whole point of starting coarse is to move further per step.
@@ -474,6 +475,13 @@ pub fn register_rigid(
         let trans = params.translation_step_mm * factor;
         let scale = [rot, rot, rot, trans, trans, trans];
         p = powell(&mut cost, p, scale, params.max_iterations, params.tolerance);
+        if cost.evaluations >= cost.budget {
+            // Past the budget every cost is the same flat value, and the line searches still
+            // move on ties, so Powell's last point is not the best one; take the best evaluated.
+            if let Some((best_p, _)) = cost.best_seen {
+                p = best_p;
+            }
+        }
         evaluations += cost.evaluations;
         best = Some(cost.score(&p));
         if evaluations >= params.max_evaluations {
@@ -686,6 +694,8 @@ struct CostFn<'a> {
     min_overlap: f64,
     evaluations: usize,
     budget: usize,
+    /// The lowest cost evaluated and its parameters, returned when the budget runs out.
+    best_seen: Option<([f64; 6], f64)>,
 }
 
 /// Costs assigned where NCC is not a meaningful number. Both are above the worst real cost
@@ -767,19 +777,24 @@ impl CostFn<'_> {
 
     fn cost(&mut self, p: &[f64; 6]) -> f64 {
         if self.evaluations >= self.budget {
-            // Out of budget: report a flat surface so the line searches stop moving and Powell
-            // falls out on its own tolerance test, leaving the best-so-far parameters in place.
+            // Out of budget: report a flat surface so Powell falls out on its own tolerance
+            // test. The line searches still step on equal values, so the caller takes
+            // `best_seen` instead of where Powell stopped.
             return COST_DEGENERATE;
         }
         self.evaluations += 1;
         let (ncc, overlap) = self.score(p);
-        if overlap < self.min_overlap {
-            return COST_NO_OVERLAP + (self.min_overlap - overlap);
+        let c = if overlap < self.min_overlap {
+            COST_NO_OVERLAP + (self.min_overlap - overlap)
+        } else if !ncc.is_finite() {
+            COST_DEGENERATE
+        } else {
+            1.0 - ncc
+        };
+        if !matches!(self.best_seen, Some((_, b)) if b <= c) {
+            self.best_seen = Some((*p, c));
         }
-        if !ncc.is_finite() {
-            return COST_DEGENERATE;
-        }
-        1.0 - ncc
+        c
     }
 }
 
@@ -1862,5 +1877,18 @@ mod tests {
         let p = RigidParams { max_evaluations: 40, ..Default::default() };
         let t = register_rigid(&fixed, dims, &affine, &moving, dims, &affine, None, &p).unwrap();
         assert!(t.evaluations <= 60, "budget 40 overrun to {}", t.evaluations);
+    }
+
+    #[test]
+    fn evaluation_limit_returns_the_best_parameters_seen() {
+        // A volume registered to itself starts at the answer. With the limit reached in the first
+        // cycle, the flat out-of-budget cost must not walk the result away from it.
+        let dims = (32, 32, 32);
+        let affine = identity_affine((1.0, 1.0, 1.0));
+        let fixed = phantom(dims);
+        let p = RigidParams { max_evaluations: 10, ..Default::default() };
+        let t = register_rigid(&fixed, dims, &affine, &fixed, dims, &affine, None, &p).unwrap();
+        assert!(t.params.iter().all(|v| v.abs() < 1e-9), "moved to {:?}", t.params);
+        assert!(t.ncc > 0.999, "ncc {}", t.ncc);
     }
 }
