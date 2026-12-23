@@ -903,8 +903,8 @@ pub fn run_iqsm(
 ///
 /// The network gets `metadata.b0_direction` on the scan's own axes, with no B0-aligned grid. The
 /// authors' axis swap for B0 closer to the second axis than to the third is not ported; hosts
-/// resample such a scan to axial first
-/// ([`OrientationSupport::ArbitraryUnlessCloserToY`](super::OrientationSupport::ArbitraryUnlessCloserToY)).
+/// resample a scan with B0 closest to the first or second axis to axial first
+/// ([`OrientationSupport::ArbitraryWhileClosestToZ`](super::OrientationSupport::ArbitraryWhileClosestToZ)).
 #[cfg(feature = "onnx")]
 pub fn run_iqsm_plus(
     phases: &[&[f64]],

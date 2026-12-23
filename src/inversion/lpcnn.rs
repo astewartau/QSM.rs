@@ -25,11 +25,14 @@
 //! - **Resampling:** none in the authors' code; the dipole kernel is built for the input's voxel
 //!   size.
 //! - **B0 direction:** the data-consistency kernel takes it; the CNN proximal operator does not.
-//!   The authors' code runs on the grid it is given. So does the pipeline: LPCNN runs on the scan's
-//!   own grid with the scan's B0 direction
-//!   ([`OrientationSupport::Arbitrary`](crate::pipeline::OrientationSupport::Arbitrary)), and
-//!   neither on a B0-aligned grid nor on a scan resampled to axial (measured below, *On a tilted
-//!   scan*).
+//!   The authors' code runs on the grid it is given. The pipeline runs LPCNN on the scan's own grid
+//!   with the scan's B0 direction while B0 is closest to the grid's third axis (`|z| >= |x|` and
+//!   `|z| >= |y|`), with no B0-aligned grid (measured below, *On a tilted scan*), and resamples the
+//!   scan to axial otherwise
+//!   ([`OrientationSupport::ArbitraryWhileClosestToZ`](crate::pipeline::OrientationSupport::ArbitraryWhileClosestToZ)).
+//!   With B0 closest to the first or second axis (sagittal or coronal slices) the proximal
+//!   operator would see the anatomy turned by about 90° from its training data, which is not
+//!   measured.
 //!
 //! # Agreement with the original
 //!
@@ -60,7 +63,8 @@
 //! measurement. Its limits: the B0-aligned arm interpolates once more than a host that resamples
 //! the whole scan to axial and keeps the output there; the tilted phantom is itself interpolated,
 //! which smooths the input and the truth (so 5° scores better than 0°); one noiseless phantom;
-//! tilts only up to 30°, about the first axis.
+//! tilts only up to 30°, about the first axis. Directions closest to the first or second axis are
+//! therefore resampled to axial: they are not measured.
 //!
 //! # Pipeline rules
 //!

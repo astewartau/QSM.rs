@@ -15,12 +15,22 @@
 //! the second axis than to the third (`abs(b0_dir[1]) > abs(b0_dir[2])`, `inference.py:537-544`;
 //! `abs(B0_dir(3)) < abs(B0_dir(2))`, `legacy/matlab/iQSM_plus.m:217-227`, at
 //! `sunhongfu/iQSM_Plus` 3ba25f5), and swap the result back. That step is not ported: this function
-//! runs on the grid it is given, as the authors do whenever `|b0_dir.y| <= |b0_dir.z|`. The
-//! pipeline reports iQSM+ as
-//! [`OrientationSupport::ArbitraryUnlessCloserToY`](crate::pipeline::OrientationSupport::ArbitraryUnlessCloserToY):
-//! hosts run it on the scan's own grid with the scan's B0 direction while B0 is at least as close to
-//! the third axis as to the second, and resample the scan to axial otherwise (measured below, *On a
-//! tilted scan*).
+//! runs on the grid it is given, as the authors do whenever `|b0_dir.y| <= |b0_dir.z|`.
+//!
+//! The authors' code does nothing for B0 closest to the first axis (a sagittal acquisition): it
+//! runs on the grid as given. Their README says sagittal and coronal scans "reconstruct correctly
+//! without any re-sampling", but its figure (README Fig. 2) shows only directions closest to the
+//! third axis (`[0, 0.707, 0.707]` simulated, `[-0.35, -0.18, 0.92]`, `[0.06, 0.41, 0.91]` and
+//! `[0, -0.475, 0.88]` in vivo), and the code has no step for x. So there is no evidence for B0
+//! closest to the first axis beyond the code not swapping.
+//!
+//! The pipeline reports iQSM+ as
+//! [`OrientationSupport::ArbitraryWhileClosestToZ`](crate::pipeline::OrientationSupport::ArbitraryWhileClosestToZ):
+//! hosts run it on the scan's own grid with the scan's B0 direction while B0 is closest to the
+//! third axis (`|z| >= |x|` and `|z| >= |y|`), and resample the scan to axial otherwise. On the
+//! scan's grid it measured better than on a B0-aligned grid, but only to 30° about the first axis
+//! (below, *On a tilted scan*); directions closest to the first or second axis are resampled
+//! because they are not measured, and for the second axis because the swap is not ported.
 //!
 //! Weights are not bundled; the caller passes the exported `iqsm-plus.onnx` bytes.
 //!
@@ -78,7 +88,8 @@
 //! to axial and keeps the output there; the tilted phantom is itself interpolated, which smooths
 //! the input and the truth (so 5° scores better than 0°); one noiseless phantom; tilts only up to
 //! 30°, about the first axis, so B0 stayed closer to the third axis and the authors' axis swap
-//! never applied.
+//! never applied. Directions closest to the first or second axis are therefore resampled to axial:
+//! they are not measured.
 //!
 //! # Pipeline rules
 //!

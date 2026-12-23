@@ -99,7 +99,8 @@ use crate::utils::portable_math::{atan2, cos, sin};
 /// higher NRMSE with the step at every tilt from 5° to 30°, LPCNN by 0.04 to 0.07 XSIM and iQSM+ by
 /// 0.006 to 0.008, with cubic convolution (measured separately; the numbers are in
 /// [`lpcnn`](mod@crate::inversion::lpcnn) and [`iqsm_plus`](mod@crate::inversion::iqsm_plus), *On a
-/// tilted scan*), so they run on the scan's grid with its B0 direction; BFRnet changes little with
+/// tilted scan*), so they run on the scan's grid with its B0 direction while B0 is closest to its
+/// third axis (resampled to axial otherwise: not measured); BFRnet changes little with
 /// the tilt (NRMSE 0.48 % at 0°, 0.55 % at 30°) and the step does not improve it (XSIM 0.791 →
 /// 0.779 at 30°, same run as the table).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
