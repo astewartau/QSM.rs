@@ -180,8 +180,9 @@ pub enum UnwrappingAlgorithm {
 /// Every algorithm enum reports its case through `orientation_support()`; for a dipole
 /// inversion the case depends on its configuration, so hosts ask
 /// [`InversionConfig::orientation_support`] (and [`iqfm_orientation_support`]
-/// for iQFM). Hosts should check [`OrientationSupport::requires_axial`] before running an oblique
-/// dataset, and hand every method that does not require it the scan's own grid. See
+/// for iQFM). Hosts should check [`OrientationSupport::requires_axial`] with the scan's B0
+/// direction before running an oblique dataset, and hand every method that does not require it
+/// the scan's own grid. See
 /// [`crate::geometry`] for the B0 direction and for resampling to a cardinal grid,
 /// [`crate::registration`] for recovering the rigid transform between volumes (which is how a
 /// multi-orientation set gets onto one grid, and where its per-orientation B0 directions come
@@ -192,6 +193,11 @@ pub enum OrientationSupport {
     /// The B0 direction is an explicit parameter — the dipole kernel is built from it — so the
     /// method reconstructs correctly on the grid the data was acquired on, whatever its
     /// orientation. See [`crate::geometry::b0_direction_from_affine`].
+    ///
+    /// LPCNN is here too: its data-consistency kernel takes the direction and its learned
+    /// proximal operator does not, and on the QSM-CI phantom tilted up to 30° it measured better
+    /// on the scan's grid with the tilted B0 direction than on a B0-aligned grid
+    /// ([`lpcnn`](mod@crate::inversion::lpcnn), *On a tilted scan*).
     Arbitrary,
     /// The method never uses B0. The SMV-family background removals rest on the spherical mean
     /// value property of harmonic fields, which is rotation-invariant.
@@ -201,11 +207,21 @@ pub enum OrientationSupport {
     /// rotate; oblique data must be resampled to a cardinal grid first
     /// ([`crate::geometry::resample_complex_to_axial`]).
     ///
-    /// Unrolled networks with a physics data-consistency term (LPCNN, MoDL-QSM, NeXtQSM) build
-    /// that term from the true direction, so they are partly corrected — but their learned prior
-    /// is still axial, so they belong here unless their runner aligns the grid itself
+    /// Unrolled networks with a physics data-consistency term (MoDL-QSM, NeXtQSM) build that
+    /// term from the true direction, so they are partly corrected — but their learned prior is
+    /// still axial, so they belong here unless their runner aligns the grid itself
     /// ([`OrientationSupport::B0Aligned`]).
     AxialOnly,
+    /// [`Arbitrary`](Self::Arbitrary) while B0 is at least as close to the grid's third axis as
+    /// to its second (`|b0_dir.z| >= |b0_dir.y|`, voxel axes), [`AxialOnly`](Self::AxialOnly)
+    /// otherwise ([`requires_axial`](Self::requires_axial)).
+    ///
+    /// iQSM+ takes the B0 direction as a network input, and its authors run it on the scan's grid
+    /// when `|b0_dir.y| <= |b0_dir.z|`. Otherwise they swap the second and third axes of the
+    /// data and of the direction first (`sunhongfu/iQSM_Plus` 3ba25f5, `inference.py:537-544`,
+    /// `legacy/matlab/iQSM_plus.m:217-227`), a step QSM.rs does not port yet, so those scans are
+    /// resampled to axial ([`iqsm_plus`](mod@crate::inversion::iqsm_plus)).
+    ArbitraryUnlessCloserToY,
     /// A network that assumes B0 along `+z`, whose pipeline runner resamples a tilted scan onto a
     /// B0-aligned grid itself and returns its output on the scan's grid
     /// ([`crate::utils::run_on_network_grid`], with
@@ -225,9 +241,21 @@ pub enum OrientationSupport {
 }
 
 impl OrientationSupport {
-    /// Whether oblique data must be resampled before this method can be trusted.
-    pub fn requires_axial(&self) -> bool {
-        matches!(self, OrientationSupport::AxialOnly)
+    /// Whether a scan with B0 along `b0_dir` (voxel axes, as
+    /// [`crate::geometry::b0_direction_from_affine`] gives it; any length or sign) must be
+    /// resampled to axial before this method can be trusted. Always for
+    /// [`AxialOnly`](Self::AxialOnly), whatever `b0_dir` (a host may leave a scan whose tilt is
+    /// only rounding in the affine as it is); for
+    /// [`ArbitraryUnlessCloserToY`](Self::ArbitraryUnlessCloserToY), when `|b0_dir.y| > |b0_dir.z|`;
+    /// never for the others.
+    pub fn requires_axial(&self, b0_dir: (f64, f64, f64)) -> bool {
+        match self {
+            OrientationSupport::AxialOnly => true,
+            // The iQSM+ authors' condition for swapping the axes (`inference.py:537`):
+            // `abs(b0_dir[1]) > abs(b0_dir[2])`.
+            OrientationSupport::ArbitraryUnlessCloserToY => b0_dir.1.abs() > b0_dir.2.abs(),
+            OrientationSupport::Arbitrary | OrientationSupport::NotApplicable | OrientationSupport::B0Aligned => false,
+        }
     }
 
     /// A network that assumes B0 along `+z` and is covered by the B0-aligned resampling:
@@ -1402,8 +1430,10 @@ impl InversionAlgorithm {
     /// or through the shared ADMM/FANSI spectral setup, so all of them handle oblique data on
     /// the acquired grid. The deep-learning methods take no direction for their learned part;
     /// those the B0-aligned resampling covers depend on `b0_aligned`
-    /// ([`OrientationSupport::B0Aligned`] with `Rotate`). AutoQSM, LPCNN and iQSM+ are not
-    /// covered ([`crate::utils::b0_aligned`]). Hosts with a configuration ask
+    /// ([`OrientationSupport::B0Aligned`] with `Rotate`). AutoQSM is not covered and needs axial
+    /// data. LPCNN and iQSM+ take the B0 direction and run on the scan's grid
+    /// ([`crate::utils::b0_aligned`]; iQSM+ only while B0 is closer to the third axis than to the
+    /// second, [`OrientationSupport::ArbitraryUnlessCloserToY`]). Hosts with a configuration ask
     /// [`InversionConfig::orientation_support`].
     pub fn orientation_support(&self, b0_aligned: crate::utils::B0AlignedResampling) -> OrientationSupport {
         match self {
@@ -1428,7 +1458,10 @@ impl InversionAlgorithm {
             | InversionAlgorithm::AmpPe
             | InversionAlgorithm::Lsqr
             // QSMnetME's route rotates the field into its training frame (B0 along z) itself.
-            | InversionAlgorithm::Qsmnetme => OrientationSupport::Arbitrary,
+            | InversionAlgorithm::Qsmnetme
+            // LPCNN's data-consistency kernel takes the direction; measured on the scan's grid
+            // (`crate::inversion::lpcnn`, "On a tilted scan").
+            | InversionAlgorithm::Lpcnn => OrientationSupport::Arbitrary,
             InversionAlgorithm::Xqsm
             | InversionAlgorithm::Qsmnet
             | InversionAlgorithm::QsmnetPlus
@@ -1437,9 +1470,8 @@ impl InversionAlgorithm {
             | InversionAlgorithm::ModlQsm
             | InversionAlgorithm::Nextqsm
             | InversionAlgorithm::Iqsm => OrientationSupport::b0_blind_network(b0_aligned),
-            InversionAlgorithm::Autoqsm
-            | InversionAlgorithm::Lpcnn
-            | InversionAlgorithm::IqsmPlus => OrientationSupport::AxialOnly,
+            InversionAlgorithm::Autoqsm => OrientationSupport::AxialOnly,
+            InversionAlgorithm::IqsmPlus => OrientationSupport::ArbitraryUnlessCloserToY,
         }
     }
 }
@@ -1944,8 +1976,13 @@ mod orientation_tests {
     use super::*;
     use crate::utils::B0AlignedResampling;
 
+    /// B0 tilted 30° from the third axis towards the second, as on an oblique axial slab.
+    const TILTED: (f64, f64, f64) = (0.0, 0.5, 0.866_025_403_784_438_6);
+
     /// Every classical inversion builds its kernel from the supplied direction, so it must claim
     /// Arbitrary. If a new one is added without wiring bdir through, this is where it shows up.
+    /// QSMnetME rotates into its training frame itself, and LPCNN's data-consistency kernel takes
+    /// the direction (measured on the scan's grid, `crate::inversion::lpcnn`).
     #[test]
     fn classical_inversions_take_a_direction() {
         for a in [
@@ -1955,11 +1992,11 @@ mod orientation_tests {
             InversionAlgorithm::Star, InversionAlgorithm::Tgv, InversionAlgorithm::Qsmart, InversionAlgorithm::Ndi,
             InversionAlgorithm::Fansi, InversionAlgorithm::FansiTgv, InversionAlgorithm::L1qsm,
             InversionAlgorithm::Whqsm, InversionAlgorithm::Hdqsm, InversionAlgorithm::AmpPe,
-            InversionAlgorithm::Lsqr, InversionAlgorithm::Qsmnetme,
+            InversionAlgorithm::Lsqr, InversionAlgorithm::Qsmnetme, InversionAlgorithm::Lpcnn,
         ] {
             for r in [B0AlignedResampling::Rotate, B0AlignedResampling::Off] {
                 assert_eq!(a.orientation_support(r), OrientationSupport::Arbitrary, "{a:?}");
-                assert!(!a.orientation_support(r).requires_axial(), "{a:?}");
+                assert!(!a.orientation_support(r).requires_axial(TILTED), "{a:?}");
             }
         }
     }
@@ -1977,25 +2014,47 @@ mod orientation_tests {
         ] {
             let config = InversionConfig { algorithm: a, ..Default::default() };
             assert_eq!(config.orientation_support(), OrientationSupport::B0Aligned, "{a:?}");
-            assert!(!config.orientation_support().requires_axial(), "{a:?}");
+            assert!(!config.orientation_support().requires_axial(TILTED), "{a:?}");
             let off = InversionConfig { b0_aligned: R::Off, ..config };
             assert_eq!(off.orientation_support(), OrientationSupport::AxialOnly, "{a:?}");
-            assert!(off.orientation_support().requires_axial(), "{a:?}");
+            assert!(off.orientation_support().requires_axial(TILTED), "{a:?}");
         }
         assert_eq!(iqfm_orientation_support(R::Rotate), OrientationSupport::B0Aligned);
         assert_eq!(iqfm_orientation_support(R::Off), OrientationSupport::AxialOnly);
     }
 
-    /// The networks the B0-aligned resampling leaves out need axial data either way.
+    /// AutoQSM, which the B0-aligned resampling leaves out and which takes no B0 direction, needs
+    /// axial data either way.
     #[test]
-    fn uncovered_networks_need_axial_data() {
-        for a in [InversionAlgorithm::Autoqsm, InversionAlgorithm::Lpcnn, InversionAlgorithm::IqsmPlus] {
-            for r in [B0AlignedResampling::Rotate, B0AlignedResampling::Off] {
-                assert!(a.orientation_support(r).requires_axial(), "{a:?}");
-            }
-            let config = InversionConfig { algorithm: a, ..Default::default() };
-            assert!(config.orientation_support().requires_axial(), "{a:?}");
+    fn autoqsm_needs_axial_data() {
+        let a = InversionAlgorithm::Autoqsm;
+        for r in [B0AlignedResampling::Rotate, B0AlignedResampling::Off] {
+            assert_eq!(a.orientation_support(r), OrientationSupport::AxialOnly);
+            assert!(a.orientation_support(r).requires_axial(TILTED));
         }
+        let config = InversionConfig { algorithm: a, ..Default::default() };
+        assert!(config.orientation_support().requires_axial(TILTED));
+    }
+
+    /// iQSM+ runs on the scan's grid while B0 is at least as close to the third axis as to the
+    /// second (the authors' code runs it as it is then), and needs axial data otherwise (where the
+    /// authors swap the axes, which is not ported), whatever `b0_aligned` says.
+    #[test]
+    fn iqsm_plus_takes_the_scan_grid_while_b0_is_closer_to_z_than_y() {
+        let a = InversionAlgorithm::IqsmPlus;
+        for r in [B0AlignedResampling::Rotate, B0AlignedResampling::Off] {
+            let support = a.orientation_support(r);
+            assert_eq!(support, OrientationSupport::ArbitraryUnlessCloserToY);
+            for z_closer in [(0.0, 0.0, 1.0), TILTED, (0.0, -0.5, -0.866), (0.9, 0.3, 0.3), (0.0, 0.707, 0.707)] {
+                assert!(!support.requires_axial(z_closer), "{z_closer:?}");
+            }
+            for y_closer in [(0.0, 1.0, 0.0), (0.0, 0.866, 0.5), (0.0, -0.8, 0.6), (0.1, 0.71, -0.7)] {
+                assert!(support.requires_axial(y_closer), "{y_closer:?}");
+            }
+        }
+        let config = InversionConfig { algorithm: a, ..Default::default() };
+        assert!(!config.orientation_support().requires_axial(TILTED));
+        assert!(config.orientation_support().requires_axial((0.0, 0.866, 0.5)));
     }
 
     /// SMV-family background removal is harmonic and rotation-invariant; only PDF cares.
@@ -2008,7 +2067,7 @@ mod orientation_tests {
             BgRemovalAlgorithm::Iharperella, BgRemovalAlgorithm::Bfrnet,
         ] {
             assert_eq!(a.orientation_support(), OrientationSupport::NotApplicable, "{a:?}");
-            assert!(!a.orientation_support().requires_axial(), "{a:?}");
+            assert!(!a.orientation_support().requires_axial(TILTED), "{a:?}");
         }
     }
 
@@ -2018,12 +2077,12 @@ mod orientation_tests {
         for a in [SeparationAlgorithm::ChiSepIlsqr, SeparationAlgorithm::ChiSepMedi, SeparationAlgorithm::ChiSepNet] {
             assert_eq!(a.orientation_support(), OrientationSupport::Arbitrary, "{a:?}");
         }
-        assert!(SeparationAlgorithm::SusepNet.orientation_support().requires_axial());
+        assert!(SeparationAlgorithm::SusepNet.orientation_support().requires_axial(TILTED));
         for a in [
             SeparationAlgorithm::R2starQsm, SeparationAlgorithm::WaveSep,
             SeparationAlgorithm::Decompose, SeparationAlgorithm::HcChisep,
         ] {
-            assert!(!a.orientation_support().requires_axial(), "{a:?}");
+            assert!(!a.orientation_support().requires_axial(TILTED), "{a:?}");
         }
     }
 }

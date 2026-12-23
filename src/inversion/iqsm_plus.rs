@@ -11,8 +11,16 @@
 //! margin**, centre-pad to a multiple of 16, run, ×mask, then paste the result back
 //! into the full grid. Multi-echo data is combined with (magnitude·TE)² weighting.
 //!
-//! Only axial-ish acquisitions are handled directly here; the authors' extra
-//! axis-permutation for strongly oblique fields (`|dir_y| > |dir_z|`) is not applied.
+//! The authors swap the second and third axes of the data and of `z_prjs` when B0 is closer to
+//! the second axis than to the third (`abs(b0_dir[1]) > abs(b0_dir[2])`, `inference.py:537-544`;
+//! `abs(B0_dir(3)) < abs(B0_dir(2))`, `legacy/matlab/iQSM_plus.m:217-227`, at
+//! `sunhongfu/iQSM_Plus` 3ba25f5), and swap the result back. That step is not ported: this function
+//! runs on the grid it is given, as the authors do whenever `|b0_dir.y| <= |b0_dir.z|`. The
+//! pipeline reports iQSM+ as
+//! [`OrientationSupport::ArbitraryUnlessCloserToY`](crate::pipeline::OrientationSupport::ArbitraryUnlessCloserToY):
+//! hosts run it on the scan's own grid with the scan's B0 direction while B0 is at least as close to
+//! the third axis as to the second, and resample the scan to axial otherwise (measured below, *On a
+//! tilted scan*).
 //!
 //! Weights are not bundled; the caller passes the exported `iqsm-plus.onnx` bytes.
 //!
@@ -47,6 +55,30 @@
 //! used for iQSM+ until 2026-10-31) differs from it by 3.1 % NRMSE (measured 2026-10-30);
 //! [`iqsm_plus_multi_echo`] matches the (mag·TE)² combination of the original's per-echo outputs
 //! to 2.5e-4 % (measured 2026-10-31).
+//!
+//! # On a tilted scan
+//!
+//! The QSM-CI simulated head (1 mm, B0 along z) resampled onto grids rotated about the first axis
+//! by θ, with B0 = (0, sin θ, cos θ) in the metadata, scored in the tilted mask against the tilted
+//! χ truth. "Scan grid" runs iQSM+ on the tilted grid with the tilted B0 direction. "B0-aligned"
+//! resamples to a grid with B0 along its third axis (as
+//! [`run_on_network_grid`](crate::utils::run_on_network_grid) does), runs there with B0 =
+//! (0, 0, 1), and resamples back. NRMSE (normalised by the truth's range), XSIM, and in brackets
+//! the correlation; at 0° there is nothing to resample.
+//!
+//! | iQSM+ | 0° | 5° | 10° | 20° | 30° |
+//! |---|---|---|---|---|---|
+//! | scan grid, B0 direction | 0.766 %, 0.290 (0.610) | 0.714 %, 0.315 (0.637) | 0.711 %, 0.318 (0.643) | 0.702 %, 0.318 (0.647) | 0.716 %, 0.314 (0.636) |
+//! | B0-aligned | | 0.727 %, 0.309 (0.626) | 0.724 %, 0.311 (0.631) | 0.726 %, 0.310 (0.628) | 0.729 %, 0.308 (0.627) |
+//!
+//! XSIM is higher on the scan grid at every tilt, by 0.006 to 0.008, and NRMSE lower. Measured
+//! 2026-12-23 by temporary tests in `tests/dl_models.rs` (QSM.rs PR #534, closed unmerged, commit
+//! 4d34f24; CI run 51306627636); [`lpcnn`](mod@crate::inversion::lpcnn) has the same measurement.
+//! Its limits: the B0-aligned arm interpolates once more than a host that resamples the whole scan
+//! to axial and keeps the output there; the tilted phantom is itself interpolated, which smooths
+//! the input and the truth (so 5° scores better than 0°); one noiseless phantom; tilts only up to
+//! 30°, about the first axis, so B0 stayed closer to the third axis and the authors' axis swap
+//! never applied.
 //!
 //! # Pipeline rules
 //!

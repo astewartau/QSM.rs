@@ -169,6 +169,9 @@ pub enum Need {
     /// ([`OrientationSupport::B0Aligned`](crate::pipeline::OrientationSupport::B0Aligned)) do not
     /// list it; a host that turns that off asks
     /// [`InversionConfig::orientation_support`](crate::pipeline::InversionConfig::orientation_support).
+    /// Nor does iQSM+, which takes the B0 direction and needs axial data only when B0 is closer
+    /// to the grid's second axis than to its third
+    /// ([`OrientationSupport::ArbitraryUnlessCloserToY`](crate::pipeline::OrientationSupport::ArbitraryUnlessCloserToY)).
     Axial,
     /// An R2′ map in Hz: R2* minus R2 from a multi-echo spin-echo scan, or one the user
     /// supplies, or one R2PRIMEnet predicts from R2*.

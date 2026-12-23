@@ -25,9 +25,11 @@
 //! - **Resampling:** none in the authors' code; the dipole kernel is built for the input's voxel
 //!   size.
 //! - **B0 direction:** the data-consistency kernel takes it; the CNN proximal operator does not.
-//!   The pipeline does not run LPCNN on a B0-aligned grid, as it does the networks that take no B0
-//!   direction: on the QSM-CI phantom LPCNN's result barely changes with the tilt, and that step
-//!   makes it worse at every tilt measured (in [`B0AlignedResampling`](crate::utils::B0AlignedResampling)).
+//!   The authors' code runs on the grid it is given. So does the pipeline: LPCNN runs on the scan's
+//!   own grid with the scan's B0 direction
+//!   ([`OrientationSupport::Arbitrary`](crate::pipeline::OrientationSupport::Arbitrary)), and
+//!   neither on a B0-aligned grid nor on a scan resampled to axial (measured below, *On a tilted
+//!   scan*).
 //!
 //! # Agreement with the original
 //!
@@ -36,6 +38,29 @@
 //! (QSMxT/QSM-CI#316; the fixture is regenerated in Actions by
 //! `tests/data/dl_dipole_qsmci_small.py`): NRMSE 3.7e-5 %, max |Δ| 8.5e-8 ppm (measured
 //! 2026-10-30): float32 rounding.
+//!
+//! # On a tilted scan
+//!
+//! The QSM-CI simulated head (1 mm, B0 along z) resampled onto grids rotated about the first axis
+//! by θ, with B0 = (0, sin θ, cos θ) in the metadata, scored in the tilted mask against the tilted
+//! χ truth. "Scan grid" runs LPCNN on the tilted grid with the tilted B0 direction. "B0-aligned"
+//! resamples to a grid with B0 along its third axis (as
+//! [`run_on_network_grid`](crate::utils::run_on_network_grid) does), runs there with B0 =
+//! (0, 0, 1), and resamples back. NRMSE (normalised by the truth's range), XSIM, and in brackets
+//! the correlation; at 0° there is nothing to resample.
+//!
+//! | LPCNN | 0° | 5° | 10° | 20° | 30° |
+//! |---|---|---|---|---|---|
+//! | scan grid, B0 direction | 0.427 %, 0.662 (0.895) | 0.405 %, 0.657 (0.901) | 0.408 %, 0.652 (0.899) | 0.418 %, 0.636 (0.894) | 0.431 %, 0.620 (0.887) |
+//! | B0-aligned | | 0.470 %, 0.586 (0.867) | 0.464 %, 0.596 (0.871) | 0.466 %, 0.595 (0.870) | 0.480 %, 0.577 (0.863) |
+//!
+//! XSIM is higher on the scan grid at every tilt, by 0.04 to 0.07, and NRMSE lower. Measured
+//! 2026-12-23 by temporary tests in `tests/dl_models.rs` (QSM.rs PR #534, closed unmerged, commit
+//! 4d34f24; CI run 51306627636); [`iqsm_plus`](mod@crate::inversion::iqsm_plus) has the same
+//! measurement. Its limits: the B0-aligned arm interpolates once more than a host that resamples
+//! the whole scan to axial and keeps the output there; the tilted phantom is itself interpolated,
+//! which smooths the input and the truth (so 5° scores better than 0°); one noiseless phantom;
+//! tilts only up to 30°, about the first axis.
 //!
 //! # Pipeline rules
 //!

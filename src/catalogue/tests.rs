@@ -271,18 +271,21 @@ fn needs_and_skips_have_no_repeats() {
 /// `Need::Axial` is exactly the dispatched methods whose `orientation_support()` at default
 /// settings is `AxialOnly`, plus R2PRIMEnet, a network outside those enums that takes no B0
 /// direction (run on its own). iQFM follows [`iqfm_orientation_support`](crate::pipeline::iqfm_orientation_support).
+/// A method whose answer depends on the B0 direction (iQSM+) does not list it.
 #[test]
 fn axial_need_matches_orientation_support() {
+    use crate::pipeline::OrientationSupport;
     let axial = |stage, id| find(stage, id).unwrap().needs.contains(&Need::Axial);
+    let axial_only = |s: OrientationSupport| s == OrientationSupport::AxialOnly;
     for a in bg_removal_variants() {
-        assert_eq!(axial(Stage::BackgroundRemoval, a.id()), a.orientation_support().requires_axial(), "{}", a.id());
+        assert_eq!(axial(Stage::BackgroundRemoval, a.id()), axial_only(a.orientation_support()), "{}", a.id());
     }
     for a in inversion_variants() {
         let default = crate::pipeline::InversionConfig { algorithm: a, ..Default::default() };
-        assert_eq!(axial(Stage::Inversion, a.id()), default.orientation_support().requires_axial(), "{}", a.id());
+        assert_eq!(axial(Stage::Inversion, a.id()), axial_only(default.orientation_support()), "{}", a.id());
     }
     for a in separation_variants() {
-        assert_eq!(axial(Stage::Separation, a.id()), a.orientation_support().requires_axial(), "{}", a.id());
+        assert_eq!(axial(Stage::Separation, a.id()), axial_only(a.orientation_support()), "{}", a.id());
     }
     let outside: Vec<_> = METHODS.iter().filter(|m| m.needs.contains(&Need::Axial))
         .filter(|m| !matches!(m.stage, Stage::BackgroundRemoval | Stage::Inversion | Stage::Separation)
@@ -290,7 +293,7 @@ fn axial_need_matches_orientation_support() {
         .map(|m| m.id).collect();
     assert_eq!(outside, ["r2primenet"]);
     let iqfm = crate::pipeline::iqfm_orientation_support(Default::default());
-    assert_eq!(axial(Stage::BackgroundRemoval, "iqfm"), iqfm.requires_axial());
+    assert_eq!(axial(Stage::BackgroundRemoval, "iqfm"), axial_only(iqfm));
 }
 
 /// An inversion's `skips` are the stages its [`InversionInput`](crate::pipeline::InversionInput)
