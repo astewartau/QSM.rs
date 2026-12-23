@@ -70,6 +70,7 @@
 
 use crate::fft::Fft3dWorkspace;
 use crate::inversion::admm::prepare_fansi_spectral;
+use crate::utils::padding::{pad3d, unpad3d};
 use crate::utils::special::{erfc, erfcx};
 use crate::error::InputError;
 use crate::utils::wavelet::{Periodization, WaveletPlan};
@@ -297,16 +298,16 @@ pub fn amp_pe(
     );
 
     // Pad field / mask / magnitude to the wavelet-friendly grid.
-    let field_p = pad_volume(local_field, orig, pad);
+    let field_p = pad3d(local_field, orig, pad);
     let mask_f: Vec<f64> = mask.iter().map(|&m| if m != 0 { 1.0 } else { 0.0 }).collect();
-    let mask_p = pad_volume(&mask_f, orig, pad);
+    let mask_p = pad3d(&mask_f, orig, pad);
     let imag_p = match magnitude {
-        Some(mag) => pad_volume(&mag.iter().map(|&v| v.abs()).collect::<Vec<_>>(), orig, pad),
+        Some(mag) => pad3d(&mag.iter().map(|&v| v.abs()).collect::<Vec<_>>(), orig, pad),
         None => mask_p.clone(),
     };
     let have_mag = magnitude.is_some();
     let morph_p = match morphology_magnitude {
-        Some(mag) => pad_volume(&mag.iter().map(|&v| v.abs()).collect::<Vec<_>>(), orig, pad),
+        Some(mag) => pad3d(&mag.iter().map(|&v| v.abs()).collect::<Vec<_>>(), orig, pad),
         None => imag_p.clone(),
     };
 
@@ -435,7 +436,7 @@ pub fn amp_pe(
             x_curr[i] = 0.0;
         }
     }
-    Ok(crop_volume(&x_curr, pad, orig))
+    Ok(unpad3d(&x_curr, pad, orig))
 }
 
 /// Persistent GAMP state carried across linearization iterations.
@@ -1070,40 +1071,6 @@ fn build_wave_mask(plan: &WaveletPlan, imag: &[f64], mask: &[f64], have_mag: boo
     }
     let thd = abs_sorted[count.max(1) - 1];
     magwav.iter().map(|v| v.abs() > thd).collect()
-}
-
-fn pad_volume(v: &[f64], orig: (usize, usize, usize), pad: (usize, usize, usize)) -> Vec<f64> {
-    if orig == pad {
-        return v.to_vec();
-    }
-    let (ox, oy, oz) = orig;
-    let (px, py, pz) = pad;
-    let mut out = vec![0.0; px * py * pz];
-    for k in 0..oz {
-        for j in 0..oy {
-            for i in 0..ox {
-                out[i + j * px + k * px * py] = v[i + j * ox + k * ox * oy];
-            }
-        }
-    }
-    out
-}
-
-fn crop_volume(v: &[f64], pad: (usize, usize, usize), orig: (usize, usize, usize)) -> Vec<f64> {
-    if orig == pad {
-        return v.to_vec();
-    }
-    let (ox, oy, oz) = orig;
-    let (px, py, _pz) = pad;
-    let mut out = vec![0.0; ox * oy * oz];
-    for k in 0..oz {
-        for j in 0..oy {
-            for i in 0..ox {
-                out[i + j * ox + k * ox * oy] = v[i + j * px + k * px * py];
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
