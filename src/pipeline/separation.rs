@@ -17,16 +17,16 @@
 //! - `Decompose` takes a QSM per echo ([`SeparationInputs::qsm_per_echo`]), as its authors
 //!   do (a STAR-QSM per echo); producing those is the caller's.
 //! - The analytic methods' D_r is calibrated at 3 T only. `ChiSepMedi` and `ChiSepIlsqr` default
-//!   to the χ-separation toolbox's `137·(B0/2.9)` (from the authors' code). `WaveSep` keeps
-//!   137 Hz/ppm at every field, while `R2starQsm` and `HcChisep` scale theirs by B0/3;
-//!   those choices do not come from the authors.
+//!   to the χ-separation toolbox's `137·(B0/2.9)` (from the authors' code). `WaveSep`,
+//!   `R2starQsm` and `HcChisep` scale theirs by B0/3; that choice does not come from the
+//!   authors.
 //! - `ChiSepNet` runs the authors' route by default ([`ChiSepNetRoute::Toolbox`](crate::separation::ChiSepNetRoute)):
 //!   its own QSMnetME QSM (so [`SeparationInputs::qsm`] is not read), R2′ from a measured map or
 //!   R2PRIMEnet on R2*, in the 3 T, 1 mm training frame.
 
 use super::config::*;
 use crate::separation::{
-    ChiSepIlsqrInputs, ChiSepIlsqrParams, ChiSepMediInputs, ChiSepMediParams, DecomposeParams, HcChisepParams, R2starQsmParams,
+    ChiSepIlsqrInputs, ChiSepIlsqrParams, ChiSepMediInputs, ChiSepMediParams, DecomposeParams, HcChisepParams, R2starQsmParams, WaveSepParams,
 };
 
 /// Inputs for [`run_separation`]. Provide whatever the chosen algorithm needs;
@@ -135,8 +135,9 @@ pub fn run_separation(
         }
         SeparationAlgorithm::WaveSep => {
             let r2prime = need(inputs.r2prime, "r2prime")?;
+            let params = WaveSepParams { b0, ..config.wavesep.clone() };
             crate::separation::wavesep(
-                inputs.qsm, r2prime, mask, &grid, &config.wavesep, progress,
+                inputs.qsm, r2prime, mask, &grid, &params, progress,
             )?
         }
         SeparationAlgorithm::Decompose => {
