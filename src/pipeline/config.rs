@@ -954,6 +954,14 @@ pub struct FieldMappingConfig {
     /// regions labelled slice by slice, and the median wrap count removed per echo as FSL's
     /// output has it).
     pub prelude_params: PreludeParams,
+    /// Which echoes were acquired together, for a scan whose echoes come from several
+    /// acquisitions: each entry lists one acquisition's echoes, as indices into the echoes given
+    /// (which are in order of echo time). Empty (the default) is one acquisition of every echo.
+    /// The host sets it from the scan (QSMxT: two interleaved acquisitions exported as one run,
+    /// QSMxT#631). Phase-offset removal treats each acquisition as its own multi-echo scan
+    /// ([`crate::pipeline::field_mapping`], *Several acquisitions*); MEDI's complex fit and the
+    /// path without phase-offset removal do not read it.
+    pub echo_groups: Vec<Vec<usize>>,
 }
 
 /// The ROMEO command line's default phase-offset smoothing sigma, in mm (the default of
@@ -961,6 +969,35 @@ pub struct FieldMappingConfig {
 pub const ROMEO_CLI_PHASE_OFFSET_SIGMA_MM: [f64; 3] = [7.0, 7.0, 7.0];
 
 impl FieldMappingConfig {
+    /// The acquisitions of `n_echoes` echoes ([`echo_groups`](Self::echo_groups)), each's echoes
+    /// in increasing order and the acquisitions in the order of their first echo: every echo in
+    /// one acquisition when `echo_groups` is empty. An error when the groups do not list each echo
+    /// once, or when an acquisition has a single echo, whose phase offset cannot be estimated.
+    pub fn acquisitions(&self, n_echoes: usize) -> Result<Vec<Vec<usize>>, PipelineError> {
+        if self.echo_groups.is_empty() {
+            return Ok(vec![(0..n_echoes).collect()]);
+        }
+        let mut groups: Vec<Vec<usize>> = self.echo_groups.iter().map(|g| {
+            let mut g = g.clone();
+            g.sort_unstable();
+            g
+        }).collect();
+        let mut all: Vec<usize> = groups.iter().flatten().copied().collect();
+        all.sort_unstable();
+        if all != (0..n_echoes).collect::<Vec<_>>() {
+            return Err(PipelineError::InvalidInput(format!(
+                "echo_groups must list each of the {n_echoes} echoes (0 to {}) exactly once, got {:?}",
+                n_echoes.saturating_sub(1), self.echo_groups)));
+        }
+        if let Some(g) = groups.iter().find(|g| g.len() < 2) {
+            return Err(PipelineError::InvalidInput(format!(
+                "echo group {:?} has a single echo: phase-offset removal estimates an acquisition's \
+                 offset from its first two echoes, so every acquisition needs at least two", g)));
+        }
+        groups.sort_by_key(|g| g[0]);
+        Ok(groups)
+    }
+
     /// [`phase_offset_sigma_mm`](Self::phase_offset_sigma_mm) in voxels of `voxel_size`
     /// (mm), as the ROMEO command line converts it.
     pub fn phase_offset_sigma_voxels(&self, voxel_size: (f64, f64, f64)) -> [f64; 3] {
@@ -985,6 +1022,7 @@ impl Default for FieldMappingConfig {
             laplacian_keep_outside: false,
             romeo_params: RomeoParams::default(),
             prelude_params: PreludeParams::default(),
+            echo_groups: Vec::new(),
         }
     }
 }
