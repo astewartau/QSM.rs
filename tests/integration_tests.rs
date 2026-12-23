@@ -4271,7 +4271,7 @@ fn otsu_default_mask_case(scan: &OtsuScan) {
 
     // QSMxT's defaults: background removal on the field map's valid mask, iLSQR on V-SHARP's
     // eroded mask, mean referencing over that mask.
-    let reconstruct = |mask: &[u8]| -> (Vec<f64>, Vec<u8>) {
+    let reconstruct = |mask: &[u8]| -> OtsuRun {
         let t = Instant::now();
         let fm = pipeline::run_field_mapping(&phases, Some(&mags), mask, meta, &pipeline::FieldMappingConfig::default(), &mut |_, _| {})
             .expect("run_field_mapping");
@@ -4282,17 +4282,19 @@ fn otsu_default_mask_case(scan: &OtsuScan) {
             .expect("run_dipole_inversion");
         let chi = pipeline::apply_reference(&chi, &bg.eroded_mask, pipeline::QsmReference::Mean);
         println!("[INFO] {tag}: reconstruction in {:.1?}", t.elapsed());
-        (chi, bg.eroded_mask)
+        OtsuRun { field: fm.b0_field_ppm, local: bg.local_field_ppm, chi, mask: bg.eroded_mask }
     };
     assert!(matches!(pipeline::BgRemovalConfig::default().algorithm, pipeline::BgRemovalAlgorithm::Vsharp));
-    let (chi_old, f_old) = reconstruct(&m_old);
-    let (chi_new, f_new) = reconstruct(&m_new);
+    let run_old = reconstruct(&m_old);
+    let run_new = reconstruct(&m_new);
+    let (chi_old, f_old) = (&run_old.chi, &run_old.mask);
+    let (chi_new, f_new) = (&run_new.chi, &run_new.mask);
     println!("OTSU: {tag}, final (V-SHARP eroded) mask voxels old {}, corrected {}, Dice {:.6}",
-        otsu_count(&f_old), otsu_count(&f_new), common::dice_coefficient(&f_new, &f_old));
+        otsu_count(f_old), otsu_count(f_new), common::dice_coefficient(f_new, f_old));
 
     if let Some(truth) = &scan.truth {
         let both: Vec<u8> = (0..n).map(|i| f_old[i] & f_new[i] & scan.ref_mask[i]).collect();
-        for (name, chi) in [("old", &chi_old), ("corrected", &chi_new)] {
+        for (name, chi) in [("old", chi_old), ("corrected", chi_new)] {
             let (nrmse, _) = common::nrmse_challenge(chi, truth, &scan.ref_mask);
             let x = common::xsim(chi, truth, &scan.ref_mask, meta.dims);
             let (nrmse_b, _) = common::nrmse_challenge(chi, truth, &both);
@@ -4300,15 +4302,116 @@ fn otsu_default_mask_case(scan: &OtsuScan) {
             println!("OTSU: {tag}, chi {name}: in phantom mask NRMSE {nrmse:.3}%, XSIM {x:.4}; in both final masks NRMSE {nrmse_b:.3}%, XSIM {x_b:.4}");
         }
     }
-    let (rms, mx, cnt) = otsu_diff(&chi_old, &chi_new, |i| f_old[i] != 0 && f_new[i] != 0);
+    let (rms, mx, cnt) = otsu_diff(chi_old, chi_new, |i| f_old[i] != 0 && f_new[i] != 0);
     println!("OTSU: {tag}, delta chi in both final masks ({cnt} voxels): RMS {rms:.6} ppm, max {mx:.6} ppm");
-    let (rms, mx, cnt) = otsu_diff(&chi_old, &chi_new, |i| f_old[i] != 0 && f_new[i] == 0);
+    let (rms, mx, cnt) = otsu_diff(chi_old, chi_new, |i| f_old[i] != 0 && f_new[i] == 0);
     println!("OTSU: {tag}, chi in the old final mask only ({cnt} voxels): RMS {rms:.6} ppm, max {mx:.6} ppm");
-    let (rms, mx, cnt) = otsu_diff(&chi_old, &chi_new, |i| f_old[i] == 0 && f_new[i] != 0);
+    let (rms, mx, cnt) = otsu_diff(chi_old, chi_new, |i| f_old[i] == 0 && f_new[i] != 0);
     println!("OTSU: {tag}, chi in the corrected final mask only ({cnt} voxels): RMS {rms:.6} ppm, max {mx:.6} ppm");
     let sel: Vec<u8> = (0..n).map(|i| f_old[i] & f_new[i]).collect();
     let mean_shift = (0..n).filter(|&i| sel[i] != 0).map(|i| chi_new[i] - chi_old[i]).sum::<f64>() / otsu_count(&sel).max(1) as f64;
     println!("OTSU: {tag}, mean of (corrected - old) in both final masks: {mean_shift:.6} ppm (the referencing offset)");
+
+    // Where the change sits: by region and by distance from the voxels the mask lost, for the
+    // field map, V-SHARP's local field and χ.
+    let removed: Vec<u8> = (0..n).map(|i| u8::from(m_old[i] != 0 && m_new[i] == 0)).collect();
+    otsu_where(tag, "otsu", scan, &run_old, &run_new, &removed);
+
+    // Yardstick: the old mask less as many of its edge voxels (a non-mask 6-neighbour), picked at
+    // random with a fixed seed, as Otsu's correction removes.
+    let (nx, ny, _) = meta.dims;
+    let edge: Vec<usize> = (0..n).filter(|&i| {
+        if m_old[i] == 0 { return false; }
+        let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+        let (dx, dy, dz) = meta.dims;
+        x == 0 || y == 0 || z == 0 || x + 1 == dx || y + 1 == dy || z + 1 == dz
+            || m_old[i - 1] == 0 || m_old[i + 1] == 0 || m_old[i - nx] == 0 || m_old[i + nx] == 0
+            || m_old[i - nx * ny] == 0 || m_old[i + nx * ny] == 0
+    }).collect();
+    let k = removed.iter().filter(|&&v| v != 0).count();
+    assert!(edge.len() >= k, "fewer edge voxels ({}) than voxels to remove ({k})", edge.len());
+    let mut pick = edge.clone();
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for j in 0..k {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        let r = j + (state % (pick.len() - j) as u64) as usize;
+        pick.swap(j, r);
+    }
+    let mut m_rand = m_old.clone();
+    let mut rand_removed = vec![0u8; n];
+    for &i in &pick[..k] {
+        m_rand[i] = 0;
+        rand_removed[i] = 1;
+    }
+    println!("OTSU: {tag}, yardstick: old mask has {} edge voxels (non-mask 6-neighbour); removed {k} of them at random (xorshift, fixed seed)", edge.len());
+    let run_rand = reconstruct(&m_rand);
+    println!("OTSU: {tag}, yardstick final mask voxels {}, Dice vs old final {:.6}",
+        otsu_count(&run_rand.mask), common::dice_coefficient(&run_rand.mask, f_old));
+    otsu_where(tag, "random-edge", scan, &run_old, &run_rand, &rand_removed);
+
+    // Δχ volumes for a montage, outside the repository (local runs only).
+    if let Ok(dir) = std::env::var("QSM_OTSU_OUT_DIR") {
+        let write = |name: &str, a: &OtsuRun, b: &OtsuRun| {
+            let both: Vec<f32> = (0..n).map(|i| if a.mask[i] != 0 && b.mask[i] != 0 { (b.chi[i] - a.chi[i]) as f32 } else { f32::NAN }).collect();
+            let bytes: Vec<u8> = both.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/{tag}-dchi-{name}.f32"), bytes).expect("write");
+        };
+        write("otsu", &run_old, &run_new);
+        write("random-edge", &run_old, &run_rand);
+        std::fs::write(format!("{dir}/{tag}-removed-otsu.u8"), &removed).expect("write");
+        std::fs::write(format!("{dir}/{tag}-removed-random-edge.u8"), &rand_removed).expect("write");
+        std::fs::write(format!("{dir}/{tag}-chi-old.f32"), run_old.chi.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect::<Vec<u8>>()).expect("write");
+        println!("[INFO] {tag}: dims {:?} volumes written to {dir}", meta.dims);
+    }
+}
+
+/// One reconstruction's intermediates: field map and V-SHARP local field (ppm), χ, final mask.
+struct OtsuRun {
+    field: Vec<f64>,
+    local: Vec<f64>,
+    chi: Vec<f64>,
+    mask: Vec<u8>,
+}
+
+/// Prints `OTSUWHERE:` rows comparing runs `a` and `b`: for the field map, the local field and χ,
+/// over voxels in both final masks, by region (the reference mask, and it eroded by 5 mm) and by
+/// distance from the nearest `removed` voxel: N, RMS, median, 95th and 99th percentile and max of
+/// |b - a|, and the SD of `a` in the same voxels.
+fn otsu_where(tag: &str, cmp: &str, scan: &OtsuScan, a: &OtsuRun, b: &OtsuRun, removed: &[u8]) {
+    let grid = scan.meta.grid();
+    let n = removed.len();
+    let outside: Vec<u8> = scan.ref_mask.iter().map(|&m| u8::from(m == 0)).collect();
+    let depth = qsm_core::utils::distance::distance_to_set_mm(&outside, &grid);
+    let dist = qsm_core::utils::distance::distance_to_set_mm(removed, &grid);
+    let both = |i: usize| a.mask[i] != 0 && b.mask[i] != 0;
+    let in_ref = (0..n).filter(|&i| scan.ref_mask[i] != 0).count();
+    let in_ref_both = (0..n).filter(|&i| scan.ref_mask[i] != 0 && both(i)).count();
+    println!("OTSUWHERE: {tag},{cmp},reference mask {in_ref} voxels, {in_ref_both} of them in both final masks");
+    let regions: Vec<(&str, Box<dyn Fn(usize) -> bool>)> = vec![
+        ("ref mask", Box::new(|i| scan.ref_mask[i] != 0)),
+        ("ref mask eroded 5mm", Box::new(|i| depth[i] > 5.0)),
+        ("dist 0-5mm", Box::new(|i| dist[i] <= 5.0)),
+        ("dist 5-10mm", Box::new(|i| dist[i] > 5.0 && dist[i] <= 10.0)),
+        ("dist 10-20mm", Box::new(|i| dist[i] > 10.0 && dist[i] <= 20.0)),
+        ("dist >20mm", Box::new(|i| dist[i] > 20.0)),
+    ];
+    for (qname, qa, qb) in [("field", &a.field, &b.field), ("local", &a.local, &b.local), ("chi", &a.chi, &b.chi)] {
+        for (rname, sel) in &regions {
+            let idx: Vec<usize> = (0..n).filter(|&i| both(i) && sel(i)).collect();
+            if idx.is_empty() {
+                println!("OTSUWHERE: {tag},{cmp},{qname},{rname},N 0");
+                continue;
+            }
+            let mut d: Vec<f64> = idx.iter().map(|&i| (qb[i] - qa[i]).abs()).collect();
+            d.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let pct = |p: f64| d[((p * (d.len() - 1) as f64).round()) as usize];
+            let rms = (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt();
+            let mean_a = idx.iter().map(|&i| qa[i]).sum::<f64>() / idx.len() as f64;
+            let sd_a = (idx.iter().map(|&i| (qa[i] - mean_a).powi(2)).sum::<f64>() / idx.len() as f64).sqrt();
+            println!("OTSUWHERE: {tag},{cmp},{qname},{rname},N {},RMS {rms:.6},median {:.6},p95 {:.6},p99 {:.6},max {:.6},SD {sd_a:.6}",
+                d.len(), pct(0.5), pct(0.95), pct(0.99), d[d.len() - 1]);
+        }
+    }
 }
 
 /// The measurement on the simulated head (CI), and on QSMxT's example scan when
