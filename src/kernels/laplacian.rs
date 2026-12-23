@@ -60,12 +60,6 @@ pub fn laplacian_kernel(
     l
 }
 
-/// Generate negative Laplacian kernel (commonly used for gradient regularization)
-pub fn negative_laplacian_kernel(grid: &Grid) -> Vec<f64> {
-    laplacian_kernel(grid, true)
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;

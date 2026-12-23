@@ -79,8 +79,7 @@ python -m venv .venv && .venv/bin/pip install torch==2.3.0 "monai[einops]==1.3.0
 The checkpoint was saved from a `torch.compile`d model; the script strips the `_orig_mod.` prefix
 from its keys. Environment: Python 3.10, torch 2.3.0 (CPU), onnx 1.23.
 
-To be hosted as `rs2-net.onnx` on `qsmxt/qsm-onnx-weights` (registry status `Pending` until then;
-bring-your-own via `$QSM_MODEL_DIR` works meanwhile). Verified export (reproducible — re-running
+Hosted as `rs2-net.onnx` on `qsmxt/qsm-onnx-weights`. Verified export (reproducible — re-running
 gives identical bytes): 63,456,162 bytes, sha256
 `a120ce43b06a9f3ddecf85bf18f281cbb54c354ef15b34a6bcaaffa4e3c4a570`. Against PyTorch the logits
 agree to max |diff| 2.2e-3 with the same sign at 99.9998 % of voxels.

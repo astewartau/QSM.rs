@@ -79,16 +79,6 @@ use crate::utils::morphology::{dilate_ball, imerode_sphere};
 use crate::utils::fdlibm;
 use crate::utils::portable_math as pm;
 
-/// Result of curvature calculation
-pub struct CurvatureResult {
-    /// Gaussian curvature at surface voxels (full volume, 0 for non-surface)
-    pub gaussian_curvature: Vec<f64>,
-    /// Mean curvature at surface voxels (full volume, 0 for non-surface)
-    pub mean_curvature: Vec<f64>,
-    /// Indices of surface voxels
-    pub surface_indices: Vec<usize>,
-}
-
 /// Simple 3D point structure
 #[derive(Clone, Copy, Debug)]
 struct Point3D {
@@ -716,81 +706,6 @@ fn convolve_1d_direction_masked(
     result
 }
 
-/// Simple Gaussian curvature calculation for mask boundary
-/// Returns full volume with curvature values at surface voxels
-pub fn calculate_gaussian_curvature(
-    mask: &[u8],
-    grid: &Grid,
-) -> CurvatureResult {
-    let (nx, ny, nz) = grid.dims;
-    let n_total = nx * ny * nz;
-
-    // Extract surface voxels
-    let surface_indices = extract_surface_voxels(mask, nx, ny, nz);
-
-    if surface_indices.is_empty() {
-        return CurvatureResult {
-            gaussian_curvature: vec![0.0; n_total],
-            mean_curvature: vec![0.0; n_total],
-            surface_indices: Vec::new(),
-        };
-    }
-
-    // Convert surface indices to 3D points
-    let all_points: Vec<Point3D> = surface_indices
-        .iter()
-        .map(|&idx| {
-            let i = idx % nx;
-            let j = (idx / nx) % ny;
-            let k = idx / (nx * ny);
-            Point3D::new(i as f64, j as f64, k as f64)
-        })
-        .collect();
-
-    // Deduplicate (x,y) — same logic as calculate_curvature_proximity
-    let mut xy_to_rep: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut is_representative = vec![false; all_points.len()];
-    for (idx, p) in all_points.iter().enumerate() {
-        let key = (p.x as usize, p.y as usize);
-        xy_to_rep.entry(key).or_insert_with(|| {
-            is_representative[idx] = true;
-            idx
-        });
-    }
-    let rep_indices: Vec<usize> = (0..all_points.len())
-        .filter(|&i| is_representative[i])
-        .collect();
-    let mut orig_to_rep = vec![0usize; all_points.len()];
-    for (new_idx, &old_idx) in rep_indices.iter().enumerate() {
-        orig_to_rep[old_idx] = new_idx;
-    }
-    let rep_points: Vec<Point3D> = rep_indices.iter().map(|&i| all_points[i]).collect();
-
-    // Triangulate the unique representatives (2-D Delaunay, as above)
-    let (triangles, boundary) = triangulate_surface(&rep_points);
-
-    // Compute curvatures on representatives
-    let (gc_points, mc_points, _amixed) = compute_curvatures_from_mesh(&rep_points, &triangles, &boundary);
-
-    // Create full volumes — only representative vertices get curvature values
-    let mut gaussian_curvature = vec![0.0f64; n_total];
-    let mut mean_curvature = vec![0.0f64; n_total];
-
-    for (orig_idx, &vol_idx) in surface_indices.iter().enumerate() {
-        if is_representative[orig_idx] {
-            let rep_idx = orig_to_rep[orig_idx];
-            gaussian_curvature[vol_idx] = gc_points[rep_idx];
-            mean_curvature[vol_idx] = mc_points[rep_idx];
-        }
-    }
-
-    CurvatureResult {
-        gaussian_curvature,
-        mean_curvature,
-        surface_indices,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,72 +1070,6 @@ mod tests {
                 assert!((result[i]).abs() < 1e-10, "Masked-out voxel should be 0, got {}", result[i]);
             }
         }
-    }
-
-    // =====================================================================
-    // Tests for calculate_gaussian_curvature (main public function)
-    // =====================================================================
-
-    #[test]
-    fn test_calculate_gaussian_curvature_sphere() {
-        let n = 12;
-        let mask = make_sphere_mask(n, 4.5);
-        let result = calculate_gaussian_curvature(&mask, &grid(n, n, n));
-
-        assert_eq!(result.gaussian_curvature.len(), n * n * n);
-        assert_eq!(result.mean_curvature.len(), n * n * n);
-        assert!(!result.surface_indices.is_empty(), "Should have surface indices");
-
-        // Surface curvature values should be finite
-        for &idx in &result.surface_indices {
-            assert!(
-                result.gaussian_curvature[idx].is_finite(),
-                "GC at surface index {} should be finite",
-                idx
-            );
-            assert!(
-                result.mean_curvature[idx].is_finite(),
-                "MC at surface index {} should be finite",
-                idx
-            );
-        }
-
-        // Non-surface voxels should have zero curvature
-        let surface_set: std::collections::HashSet<usize> =
-            result.surface_indices.iter().cloned().collect();
-        for i in 0..(n * n * n) {
-            if !surface_set.contains(&i) {
-                assert!(
-                    (result.gaussian_curvature[i]).abs() < 1e-10,
-                    "Non-surface GC should be 0"
-                );
-                assert!(
-                    (result.mean_curvature[i]).abs() < 1e-10,
-                    "Non-surface MC should be 0"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_calculate_gaussian_curvature_empty_mask() {
-        let n = 5;
-        let mask = vec![0u8; n * n * n];
-        let result = calculate_gaussian_curvature(&mask, &grid(n, n, n));
-        assert!(result.surface_indices.is_empty());
-        assert!(result.gaussian_curvature.iter().all(|&v| v == 0.0));
-        assert!(result.mean_curvature.iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn test_calculate_gaussian_curvature_single_voxel() {
-        let mut mask = vec![0u8; 125];
-        mask[62] = 1; // single voxel in center of 5x5x5
-        let result = calculate_gaussian_curvature(&mask, &grid(5, 5, 5));
-        // Single voxel is its own surface after erosion removes it
-        // Result depends on whether erosion removes it entirely
-        assert_eq!(result.gaussian_curvature.len(), 125);
-        assert_eq!(result.mean_curvature.len(), 125);
     }
 
     // =====================================================================

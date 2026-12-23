@@ -1,7 +1,9 @@
-//! Shared ADMM iteration infrastructure for TV-based inversion methods.
+//! ADMM and FANSI building blocks for the inversion methods.
 //!
-//! Provides pre-allocated buffers and a generic iteration step used by
-//! TV-ADMM, NLTV, and RTS algorithms.
+//! [`AdmmBuffers`], [`admm_step`] and [`prepare_admm_spectral`] are TV-ADMM's iteration
+//! (`tv.rs`); no other method uses them. The FANSI helpers ([`prepare_fansi_spectral`],
+//! [`prepare_fansi_kernel`] and the `fansi_*` functions) are shared by the FANSI-family ports
+//! and by NLTV and AMP-PE.
 
 use num_complex::Complex64;
 use crate::fft::Fft3dWorkspace;
@@ -57,8 +59,7 @@ impl AdmmBuffers {
 /// Performs the x-subproblem (spectral solve), convergence check,
 /// and fused z-subproblem + dual variable update.
 ///
-/// The `shrink_fn(vx, vy, vz, index) -> (zx, zy, zz)` closure captures
-/// per-algorithm differences in the proximal operator.
+/// The `shrink_fn(vx, vy, vz, index) -> (zx, zy, zz)` closure is the proximal operator.
 ///
 /// # Arguments
 /// * `buf` - Pre-allocated buffers (modified in place)

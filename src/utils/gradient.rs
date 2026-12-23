@@ -204,15 +204,6 @@ pub fn bdiv(
     div
 }
 
-/// Compute gradient magnitude squared: |∇x|² = gx² + gy² + gz²
-pub fn grad_magnitude_squared(
-    gx: &[f64], gy: &[f64], gz: &[f64]
-) -> Vec<f64> {
-    gx.iter().zip(gy.iter()).zip(gz.iter())
-        .map(|((&gxi, &gyi), &gzi)| gxi * gxi + gyi * gyi + gzi * gzi)
-        .collect()
-}
-
 // ============================================================================
 // F32 (Single Precision) Gradient Functions
 // ============================================================================
@@ -252,55 +243,6 @@ pub fn fgrad_inplace_f32(
                 }
             }
         });
-}
-
-/// Backward divergence operator (in-place, f32)
-/// Uses zero boundary conditions (matching Julia)
-#[inline]
-pub fn bdiv_inplace_f32(
-    div: &mut [f32],
-    gx: &[f32], gy: &[f32], gz: &[f32],
-    grid: &Grid,
-) {
-    let (nx, ny, nz) = grid.dims;
-    let (vsx, vsy, vsz) = (grid.vsx() as f32, grid.vsy() as f32, grid.vsz() as f32);
-    let hx = 1.0 / vsx;
-    let hy = 1.0 / vsy;
-    let hz = 1.0 / vsz;
-
-    for k in 0..nz {
-        let k_offset = k * nx * ny;
-
-        for j in 0..ny {
-            let j_offset = j * nx;
-
-            for i in 0..nx {
-                let idx = i + j_offset + k_offset;
-
-                // Zero at boundary (matching Julia)
-                let gx_xm = if i > 0 { gx[(i - 1) + j_offset + k_offset] } else { 0.0 };
-                let gy_ym = if j > 0 { gy[i + (j - 1) * nx + k_offset] } else { 0.0 };
-                let gz_zm = if k > 0 { gz[i + j_offset + (k - 1) * nx * ny] } else { 0.0 };
-
-                div[idx] = (gx[idx] - gx_xm) * hx
-                         + (gy[idx] - gy_ym) * hy
-                         + (gz[idx] - gz_zm) * hz;
-            }
-        }
-    }
-}
-
-/// Forward difference gradient operator (allocating, f32)
-pub fn fgrad_f32(
-    x: &[f32],
-    grid: &Grid,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let n_total = grid.n_total();
-    let mut gx = vec![0.0f32; n_total];
-    let mut gy = vec![0.0f32; n_total];
-    let mut gz = vec![0.0f32; n_total];
-    fgrad_inplace_f32(&mut gx, &mut gy, &mut gz, x, grid);
-    (gx, gy, gz)
 }
 
 // ============================================================================
@@ -456,56 +398,6 @@ pub fn symdiv_inplace_f32(
                 }
             }
         });
-}
-
-/// Forward difference gradient operator (in-place, f32) - masked version
-/// Only computes gradient where mask is non-zero
-#[inline]
-pub fn fgrad_masked_inplace_f32(
-    gx: &mut [f32], gy: &mut [f32], gz: &mut [f32],
-    x: &[f32],
-    mask: &[u8],
-    grid: &Grid,
-) {
-    let (nx, ny, nz) = grid.dims;
-    let (vsx, vsy, vsz) = (grid.vsx() as f32, grid.vsy() as f32, grid.vsz() as f32);
-    let hx = 1.0 / vsx;
-    let hy = 1.0 / vsy;
-    let hz = 1.0 / vsz;
-
-    for k in 0..nz {
-        let kp1 = if k + 1 < nz { k + 1 } else { 0 };
-        let k_offset = k * nx * ny;
-        let kp1_offset = kp1 * nx * ny;
-
-        for j in 0..ny {
-            let jp1 = if j + 1 < ny { j + 1 } else { 0 };
-            let j_offset = j * nx;
-            let jp1_offset = jp1 * nx;
-
-            for i in 0..nx {
-                let ip1 = if i + 1 < nx { i + 1 } else { 0 };
-
-                let idx = i + j_offset + k_offset;
-
-                if mask[idx] == 0 {
-                    gx[idx] = 0.0;
-                    gy[idx] = 0.0;
-                    gz[idx] = 0.0;
-                    continue;
-                }
-
-                let idx_xp = ip1 + j_offset + k_offset;
-                let idx_yp = i + jp1_offset + k_offset;
-                let idx_zp = i + j_offset + kp1_offset;
-
-                let x_val = x[idx];
-                gx[idx] = (x[idx_xp] - x_val) * hx;
-                gy[idx] = (x[idx_yp] - x_val) * hy;
-                gz[idx] = (x[idx_zp] - x_val) * hz;
-            }
-        }
-    }
 }
 
 /// Backward divergence of the masked field `mask·g` (in-place, f32), at every voxel:
@@ -972,46 +864,6 @@ mod tests {
     // ====================================================================
 
     #[test]
-    fn test_fgrad_f32_allocating() {
-        // Test the allocating version
-        let nx = 8;
-        let ny = 8;
-        let nz = 8;
-        let n = nx * ny * nz;
-        let grid = Grid::new(nx, ny, nz, 1.0, 1.0, 1.0);
-
-        let mut x = vec![0.0f32; n];
-        // Linear ramp in x
-        for k in 0..nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    x[i + j * nx + k * nx * ny] = i as f32;
-                }
-            }
-        }
-
-        let (gx, gy, gz) = fgrad_f32(&x, &grid);
-
-        assert_eq!(gx.len(), n);
-        assert_eq!(gy.len(), n);
-        assert_eq!(gz.len(), n);
-
-        // Interior x-gradient should be 1.0
-        for k in 0..nz {
-            for j in 0..ny {
-                for i in 0..(nx - 1) {
-                    let idx = i + j * nx + k * nx * ny;
-                    assert!(
-                        (gx[idx] - 1.0).abs() < 1e-5,
-                        "fgrad_f32 gx[{},{},{}] = {}, expected 1.0",
-                        i, j, k, gx[idx]
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn test_fgrad_inplace_f32_larger() {
         // Test with larger 8x8x8 volume (512 elements)
         let nx = 8;
@@ -1097,106 +949,6 @@ mod tests {
                         "gz at interior should be 1.0, got {}",
                         gz[idx]
                     );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_bdiv_inplace_f32_larger() {
-        // Test bdiv on 8x8x8 volume
-        let nx = 8;
-        let ny = 8;
-        let nz = 8;
-        let n = nx * ny * nz;
-        let grid = Grid::new(nx, ny, nz, 1.0, 1.0, 1.0);
-
-        // Constant gradient field
-        let gx = vec![1.0f32; n];
-        let gy = vec![1.0f32; n];
-        let gz = vec![1.0f32; n];
-
-        let mut div = vec![0.0f32; n];
-        bdiv_inplace_f32(&mut div, &gx, &gy, &gz, &grid);
-
-        // For constant gradient, backward differences give 0 at interior (i>0,j>0,k>0)
-        for k in 1..nz {
-            for j in 1..ny {
-                for i in 1..nx {
-                    let idx = i + j * nx + k * nx * ny;
-                    assert!(
-                        div[idx].abs() < 1e-5,
-                        "bdiv interior should be 0 for constant gradient, got {}",
-                        div[idx]
-                    );
-                }
-            }
-        }
-
-        // At boundary (i=0 or j=0 or k=0), should be non-zero
-        assert!(
-            div[0].abs() > 0.1,
-            "bdiv at origin should be non-zero for constant gradient"
-        );
-    }
-
-    #[test]
-    fn test_fgrad_masked_inplace_f32_larger() {
-        let nx = 8;
-        let ny = 8;
-        let nz = 8;
-        let n = nx * ny * nz;
-        let grid = Grid::new(nx, ny, nz, 1.0, 1.0, 1.0);
-
-        // Create a mask covering inner 6x6x6
-        let mut mask = vec![0u8; n];
-        for k in 1..7 {
-            for j in 1..7 {
-                for i in 1..7 {
-                    mask[i + j * nx + k * nx * ny] = 1;
-                }
-            }
-        }
-
-        // Linear ramp in x
-        let mut x = vec![0.0f32; n];
-        for k in 0..nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    x[i + j * nx + k * nx * ny] = i as f32;
-                }
-            }
-        }
-
-        let mut gx = vec![0.0f32; n];
-        let mut gy = vec![0.0f32; n];
-        let mut gz = vec![0.0f32; n];
-        fgrad_masked_inplace_f32(
-            &mut gx, &mut gy, &mut gz, &x, &mask,
-            &grid,
-        );
-
-        // Outside mask should be zero
-        for i in 0..n {
-            if mask[i] == 0 {
-                assert_eq!(gx[i], 0.0);
-                assert_eq!(gy[i], 0.0);
-                assert_eq!(gz[i], 0.0);
-            }
-        }
-
-        // Inside mask, x-gradient should be ~1.0 (for interior)
-        for k in 1..7 {
-            for j in 1..7 {
-                for i in 1..6 { // not at boundary of mask
-                    let idx = i + j * nx + k * nx * ny;
-                    if mask[idx] != 0 {
-                        assert!(
-                            (gx[idx] - 1.0).abs() < 1e-5,
-                            "masked gx inside should be 1.0, got {} at ({},{},{})",
-                            gx[idx], i, j, k
-                        );
-                    }
                 }
             }
         }
@@ -1297,26 +1049,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn test_grad_magnitude_squared() {
-        let n = 64;
-        let gx: Vec<f64> = (0..n).map(|i| i as f64 * 0.1).collect();
-        let gy: Vec<f64> = (0..n).map(|i| i as f64 * 0.2).collect();
-        let gz: Vec<f64> = (0..n).map(|i| i as f64 * 0.3).collect();
-
-        let mag_sq = grad_magnitude_squared(&gx, &gy, &gz);
-
-        assert_eq!(mag_sq.len(), n);
-        for i in 0..n {
-            let expected = gx[i] * gx[i] + gy[i] * gy[i] + gz[i] * gz[i];
-            assert!(
-                (mag_sq[i] - expected).abs() < 1e-10,
-                "grad_magnitude_squared[{}] = {}, expected {}",
-                i, mag_sq[i], expected
-            );
         }
     }
 

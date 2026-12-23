@@ -123,7 +123,7 @@ pub fn nextqsm(
         }
     }
 
-    let chi_p = nextqsm_padded(&field_p, &mask_p, &pgrid, bdir, bf_onnx, vjp_onnx, &NEXTQSM_LAMBDAS)?;
+    let chi_p = nextqsm_padded(&field_p, &mask_p, &pgrid, bdir, bf_onnx, vjp_onnx)?;
 
     // Crop back.
     let mut chi = vec![0.0f64; n];
@@ -149,16 +149,13 @@ fn pad64(s: usize) -> (usize, usize) {
 }
 
 /// NeXtQSM on a grid already sized to a multiple of 64 (no internal padding).
-/// Exposed for validation against the reference trajectory.
-#[allow(clippy::too_many_arguments)]
-pub fn nextqsm_padded(
+fn nextqsm_padded(
     field: &[f64],
     mask: &[u8],
     grid: &Grid,
     bdir: (f64, f64, f64),
     bf_onnx: &[u8],
     vjp_onnx: &[u8],
-    lambdas: &[f64],
 ) -> Result<Vec<f64>, OnnxError> {
     let (nx, ny, nz) = grid.dims;
     let n = nx * ny * nz;
@@ -176,7 +173,7 @@ pub fn nextqsm_padded(
 
     let vjp = OnnxModel::load(vjp_onnx)?;
     let mut x = bf_logits.clone();
-    for &lam in lambdas.iter() {
+    for &lam in NEXTQSM_LAMBDAS.iter() {
         let dx = dipole_forward(&x, &kernel, grid);
         // u = bf_logits − D(x);  ∇E_D = 100/(‖bf‖·‖u‖) · D(D(x) − bf)
         let u: Vec<f64> = bf_logits.iter().zip(&dx).map(|(&b, &d)| b - d).collect();

@@ -343,8 +343,6 @@ jobs:
                 output_all; exit 0 ;;
 
               # Background removal
-              src/bgremove/smv.rs)
-                bgremove="$bgremove test_bgremove_sharp test_bgremove_vsharp test_bgremove_vsharp_deconvolve test_bgremove_ismv" ;;
               src/bgremove/sharp.rs)  bgremove="$bgremove test_bgremove_sharp" ;;
               src/bgremove/resharp.rs) bgremove="$bgremove test_bgremove_resharp" ;;
               src/bgremove/vsharp.rs) bgremove="$bgremove test_bgremove_vsharp test_bgremove_vsharp_deconvolve"; pipeline="$pipeline test_pipeline_two_pass" ;;
@@ -457,8 +455,8 @@ jobs:
                       iqsm-plus)  dl="$dl test_dl_iqsm_plus models_onnx" ;;
                       rs2-net)    dl="$dl test_dl_rs2net" ;;
                       mindgrab)   dl="$dl test_dl_mindgrab" ;;
-                      # synthseg-2.0's weights are Pending (not hosted), so it has no test of its
-                      # own; its entry shares the SynthSeg code path.
+                      # synthseg-2.0 has no test of its own; its entry shares the SynthSeg code
+                      # path.
                       synthseg|synthseg-2.0) dl="$dl test_dl_synthseg test_dl_synthseg_window" ;;
                       r2primenet) dl="$dl test_dl_r2primenet models_onnx"; chisep="$chisep chisep_r2primenet" ;;
                       chi-sepnet) chisep="$chisep chisep_xsepnet"; dl="$dl models_onnx" ;;

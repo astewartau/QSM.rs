@@ -539,38 +539,6 @@ pub struct QsmartResult {
     pub vasc_mask: Vec<f64>,
 }
 
-/// Compute removed voxels mask for offset adjustment
-///
-/// removed_voxels = (mask * R_0) - vasc_only
-/// This represents voxels processed in stage 1 but not in stage 2
-pub fn compute_removed_voxels(
-    mask: &[f64],
-    r_0: &[f64],
-    vasc_only: &[f64],
-) -> Vec<f64> {
-    mask.iter()
-        .zip(r_0.iter())
-        .zip(vasc_only.iter())
-        .map(|((&m, &r), &v)| m * r - v)
-        .collect()
-}
-
-/// Compute weighted mask for iLSQR
-///
-/// For stage 1: mask * R_0
-/// For stage 2: mask * vasc_only * R_0
-pub fn compute_weighted_mask_stage1(mask: &[f64], r_0: &[f64]) -> Vec<f64> {
-    mask.iter().zip(r_0.iter()).map(|(&m, &r)| m * r).collect()
-}
-
-pub fn compute_weighted_mask_stage2(mask: &[f64], r_0: &[f64], vasc_only: &[f64]) -> Vec<f64> {
-    mask.iter()
-        .zip(r_0.iter())
-        .zip(vasc_only.iter())
-        .map(|((&m, &r), &v)| m * v * r)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

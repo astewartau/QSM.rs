@@ -13,11 +13,6 @@
 //! SMV-filtered field with the SMV-filtered dipole kernel, so its output is not a local field for
 //! the other inversions. See [`crate::inversion::msmv`](mod@crate::inversion::msmv).
 //!
-//! Note: The `smv` module provides simple spherical mean value filtering,
-//! used internally by SHARP, V-SHARP, and iSMV. It is not recommended as
-//! a standalone background removal method (it lacks the deconvolution step
-//! that SHARP provides).
-//!
 //! ## 2D multi-slice data: background removal stays 3D
 //!
 //! Background field removal is **3D** even for 2D multi-slice acquisitions, and so is the
@@ -65,7 +60,6 @@
 //! approximated, because the spherical kernels are defined on a uniform grid; see
 //! [`crate::Grid::require_contiguous_slices`].
 
-pub mod smv;
 pub mod sharp;
 pub mod resharp;
 pub mod vsharp;
@@ -77,14 +71,13 @@ pub mod iharperella;
 #[cfg(feature = "onnx")]
 pub mod bfrnet;
 
-pub use smv::smv;
 pub use sharp::{sharp, SharpParams, SharpVariant};
 pub use resharp::{resharp, ResharpParams};
 pub use vsharp::{vsharp, VsharpBall, VsharpGrid, VsharpParams};
 pub use pdf::{b0_is_oblique, pdf, DipoleKernelSpace, PdfParams};
 pub use ismv::{ismv, IsmvParams, IsmvVariant};
 pub use lbv::{lbv, lbv_multigrid, LbvParams, LbvPrecision};
-pub use sdf::{sdf, sdf_curvature, sdf_simple, sdf_with_maps, SdfMap, SdfParams};
+pub use sdf::{sdf, sdf_curvature, sdf_with_maps, SdfMap, SdfParams};
 pub use iharperella::{
     harperella, iharperella,
     HarperellaInput, HarperellaParams, HarperellaRim, IharperellaParams,

@@ -88,9 +88,7 @@
 //! - **Seed.** ROMEO.jl seeds at the voxel whose three forward edges have the best summed bin
 //!   (ties to the highest linear index) and corrects the seed's 2π count from `phase2` with
 //!   multi-echo input, or wraps it into (−π, π] otherwise (`src/seed.jl`). So does every path here
-//!   ([`crate::region_grow::grow_region_unwrap_full`]). Before, the default single-seed path
-//!   seeded at the mask's centre of mass ([`find_seed_point`], no longer used here), which could
-//!   change the global 2π offset and the growth order.
+//!   ([`crate::region_grow::grow_region_unwrap_full`]).
 //! - **Best-path weights and region merging** (`bestpath`, `merge_regions`, `correct_regions`,
 //!   all off by default) follow ROMEO.jl's bins, with two deviations where ROMEO.jl slips: each
 //!   best-path edge gets its own voxels' reliability ([`calculate_weights_bestpath`]), and a merged
@@ -382,34 +380,6 @@ pub fn calculate_weights_romeo(
     calculate_weights_romeo_with_flags(
         phase, mag, phase2, te1, te2, mask, nx, ny, nz,
         RomeoWeightType::Romeo.weight_flags(),
-    )
-}
-
-/// Calculate ROMEO edge weights with configurable weight components.
-///
-/// Legacy 3-flag interface for backward compatibility.
-pub fn calculate_weights_romeo_configurable(
-    phase: &[f64],
-    mag: &[f64],
-    phase2: Option<&[f64]>,
-    te1: f64,
-    te2: f64,
-    mask: &[u8],
-    nx: usize, ny: usize, nz: usize,
-    use_phase_gradient_coherence: bool,
-    use_mag_coherence: bool,
-    use_mag_weight: bool,
-) -> Vec<u8> {
-    let flags = [
-        true,                           // phase coherence (always on)
-        use_phase_gradient_coherence,
-        false,                          // phase linearity (use weight_type for this)
-        use_mag_coherence,
-        use_mag_weight,
-        false,                          // mag_weight2
-    ];
-    calculate_weights_romeo_with_flags(
-        phase, mag, phase2, te1, te2, mask, nx, ny, nz, flags,
     )
 }
 
@@ -729,16 +699,6 @@ pub fn calculate_weights_bestpath(
     weights
 }
 
-/// Simplified weight calculation for single-echo data (no phase2)
-pub fn calculate_weights_single_echo(
-    phase: &[f64],
-    mag: &[f64],
-    mask: &[u8],
-    nx: usize, ny: usize, nz: usize,
-) -> Vec<u8> {
-    calculate_weights_romeo(phase, mag, None, 1.0, 1.0, mask, nx, ny, nz)
-}
-
 /// Calculate per-voxel quality map from ROMEO edge weights
 ///
 /// Computes ROMEO edge weights and then aggregates them per-voxel by averaging
@@ -830,64 +790,6 @@ pub fn voxel_quality_romeo(
 // =========================================================================
 // Phase unwrapping functions
 // =========================================================================
-
-/// Find a seed point for region growing: the centre of mass of the mask, or - when that
-/// falls outside the mask, as it does for a disconnected or concave one - the nearest
-/// voxel that is inside it.
-pub fn find_seed_point(mask: &[u8], nx: usize, ny: usize, nz: usize) -> (usize, usize, usize) {
-    let mut sum_i = 0usize;
-    let mut sum_j = 0usize;
-    let mut sum_k = 0usize;
-    let mut count = 0usize;
-
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let idx = idx3d(i, j, k, nx, ny);
-                if mask[idx] > 0 {
-                    sum_i += i;
-                    sum_j += j;
-                    sum_k += k;
-                    count += 1;
-                }
-            }
-        }
-    }
-
-    if count == 0 {
-        return (nx / 2, ny / 2, nz / 2);
-    }
-
-    let (ci, cj, ck) = (sum_i / count, sum_j / count, sum_k / count);
-    if mask[idx3d(ci, cj, ck, nx, ny)] > 0 {
-        return (ci, cj, ck);
-    }
-
-    // The centre of mass of a mask that is disconnected or merely concave can fall outside
-    // it - two hemispheres, a horseshoe - and the region growers treat a seed outside the
-    // mask as nothing to do and return the input still wrapped. Fall back to the nearest
-    // voxel that is actually in the mask. For a mask whose centre of mass is inside, which
-    // is the usual case, nothing above this line changes.
-    let mut best = (ci, cj, ck);
-    let mut best_d2 = f64::INFINITY;
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                if mask[idx3d(i, j, k, nx, ny)] == 0 {
-                    continue;
-                }
-                let d2 = (i as f64 - ci as f64).powi(2)
-                    + (j as f64 - cj as f64).powi(2)
-                    + (k as f64 - ck as f64).powi(2);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best = (i, j, k);
-                }
-            }
-        }
-    }
-    best
-}
 
 /// Compute weights from params (dispatches BestPath vs ROMEO).
 fn compute_weights_from_params(
@@ -1552,47 +1454,6 @@ mod tests {
     fn grid(n: usize) -> Grid { Grid::new(n, n, n, 1.0, 1.0, 1.0) }
 
     #[test]
-    fn find_seed_point_returns_a_voxel_inside_the_mask() {
-        // The growers treat a seed outside the mask as nothing to do and hand back the input
-        // still wrapped, so a centre of mass in a hollow is a silent total failure. Two
-        // ordinary brain-mask shapes put it there.
-        let (nx, ny, nz) = (16usize, 16usize, 4usize);
-        let at = |m: &mut Vec<u8>, i: usize, j: usize, k: usize| m[i + j * nx + k * nx * ny] = 1;
-
-        // two separated blobs: the centre of mass sits in the gap between them
-        let mut split = vec![0u8; nx * ny * nz];
-        for k in 0..nz {
-            for j in 5..11 {
-                for i in 1..5 { at(&mut split, i, j, k); }
-                for i in 11..15 { at(&mut split, i, j, k); }
-            }
-        }
-        let (i, j, k) = find_seed_point(&split, nx, ny, nz);
-        assert_eq!(split[idx3d(i, j, k, nx, ny)], 1, "seed ({i},{j},{k}) is outside the mask");
-
-        // a horseshoe: one connected component, centre of mass in the hollow
-        let mut horseshoe = vec![0u8; nx * ny * nz];
-        for k in 0..nz {
-            for j in 2..14 {
-                for i in 2..5 { at(&mut horseshoe, i, j, k); }
-                for i in 11..14 { at(&mut horseshoe, i, j, k); }
-            }
-            for i in 2..14 { at(&mut horseshoe, i, 2, k); at(&mut horseshoe, i, 3, k); }
-        }
-        let (i, j, k) = find_seed_point(&horseshoe, nx, ny, nz);
-        assert_eq!(horseshoe[idx3d(i, j, k, nx, ny)], 1, "seed ({i},{j},{k}) is outside the mask");
-
-        // a convex mask is unaffected: the seed is exactly the centre of mass
-        let mut block = vec![0u8; nx * ny * nz];
-        for k in 1..3 {
-            for j in 4..12 {
-                for i in 4..12 { at(&mut block, i, j, k); }
-            }
-        }
-        assert_eq!(find_seed_point(&block, nx, ny, nz), (7, 7, 1));
-    }
-
-    #[test]
     fn romeo_unwraps_a_mask_whose_centre_of_mass_is_outside_it() {
         // The behavioural consequence: before the fallback this returned the input untouched.
         let (nx, ny, nz) = (16usize, 16usize, 2usize);
@@ -1647,7 +1508,7 @@ mod tests {
         let mag = vec![1.0; n * n * n];
         let mask = vec![1u8; n * n * n];
 
-        let weights = calculate_weights_single_echo(&phase, &mag, &mask, n, n, n);
+        let weights = calculate_weights_romeo(&phase, &mag, None, 1.0, 1.0, &mask, n, n, n);
 
         // All interior weights should be 255 (constant phase, uniform magnitude)
         let mut high_weight_count = 0;
@@ -1675,7 +1536,7 @@ mod tests {
         }
 
         let mask = vec![1u8; n * n * n];
-        let _weights = calculate_weights_single_echo(&phase, &[], &mask, n, n, n);
+        let _weights = calculate_weights_romeo(&phase, &[], None, 1.0, 1.0, &mask, n, n, n);
 
         // Weight at x=1 to x=2 edge should be low (wrapped difference = 0, but that's ok)
         // Actually, for a 2π jump, the wrapped difference is 0, so coherence is 1
@@ -1693,7 +1554,7 @@ mod tests {
         mask[0] = 0;
         mask[1] = 0;
 
-        let weights = calculate_weights_single_echo(&phase, &[], &mask, n, n, n);
+        let weights = calculate_weights_romeo(&phase, &[], None, 1.0, 1.0, &mask, n, n, n);
 
         // Edges connected to masked-out voxels should be 0
         // Weight at edge (0,0,0)-(1,0,0) should be 0 since idx 0 is masked out
@@ -1747,30 +1608,6 @@ mod tests {
             assert!((0.0..=100.0).contains(&q),
                     "Quality should be in [0, 100], got {}", q);
         }
-    }
-
-    // =========================================================================
-    // find_seed_point
-    // =========================================================================
-
-    #[test]
-    fn test_find_seed_point_full_mask() {
-        let (nx, ny, nz) = (8, 8, 8);
-        let mask = vec![1u8; nx * ny * nz];
-        let (si, sj, sk) = find_seed_point(&mask, nx, ny, nz);
-        assert_eq!(si, 3);
-        assert_eq!(sj, 3);
-        assert_eq!(sk, 3);
-    }
-
-    #[test]
-    fn test_find_seed_point_empty_mask() {
-        let (nx, ny, nz) = (8, 8, 8);
-        let mask = vec![0u8; nx * ny * nz];
-        let (si, sj, sk) = find_seed_point(&mask, nx, ny, nz);
-        assert_eq!(si, 4);
-        assert_eq!(sj, 4);
-        assert_eq!(sk, 4);
     }
 
     // =========================================================================

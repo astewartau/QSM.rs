@@ -481,9 +481,8 @@ mod tests {
     // Each of these was applied and confirmed to fail at least one assertion below: the slice
     // index dropping its slice offset; the slice grid keeping the volume's depth instead of 1;
     // in-slice axes transposed; components merged under 8-connectivity; the Laplacian skipping
-    // its re-anchoring; ROMEO run once per slice instead of once per connected component;
-    // `find_seed_point` keeping a centre of mass that lies outside the mask; and five on the
-    // consistency pass - switched off, chained against echo 0 rather than the previous echo,
+    // its re-anchoring; ROMEO run once per slice instead of once per connected component; and
+    // five on the consistency pass - switched off, chained against echo 0 rather than the previous echo,
     // referenced against a TE-scaled value instead of the wrapped step, truncating instead of
     // rounding, and sign-flipped.
     //

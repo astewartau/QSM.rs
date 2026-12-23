@@ -16,13 +16,6 @@ pub fn shrink(x: f64, threshold: f64) -> f64 {
     }
 }
 
-/// Weighted soft thresholding operator.
-/// Equivalent to shrink(x, threshold * weight).
-#[inline]
-pub fn weighted_shrink(x: f64, threshold: f64, weight: f64) -> f64 {
-    shrink(x, threshold * weight)
-}
-
 /// Vector 2-norm (L2 norm).
 #[inline]
 pub fn vec_norm(v: &[f64]) -> f64 {

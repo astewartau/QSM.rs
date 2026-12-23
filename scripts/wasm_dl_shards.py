@@ -163,7 +163,6 @@ CLASSICAL = [
     "src/bgremove/resharp.rs",
     "src/bgremove/sdf.rs",
     "src/bgremove/sharp.rs",
-    "src/bgremove/smv.rs",
     "src/bgremove/vsharp.rs",
     "src/crop.rs",
     "src/inversion/admm.rs",

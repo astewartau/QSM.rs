@@ -15,7 +15,7 @@ use super::{cache_dir, cache_path, model_dir_path, sha256_hex, ModelSpec, Weight
 /// Error from resolving or downloading model weights.
 #[derive(Debug)]
 pub enum DownloadError {
-    /// The model has no hosted URL yet (Pending) and no local copy was found.
+    /// The weight file has no hosted URL and no local copy was found.
     NotHosted { model: String, file: String },
     /// Network/transport failure.
     Http(String),

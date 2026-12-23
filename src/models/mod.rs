@@ -156,11 +156,6 @@ pub enum Framework {
 pub enum WeightStatus {
     /// Weights are converted, hosted at [`WeightFile::url`], and ready to fetch.
     Available,
-    /// A recognized target whose ONNX weights are not yet converted/hosted.
-    /// [`WeightFile::url`]/[`WeightFile::sha256`] may be empty. Listed so hosts
-    /// can surface the roadmap and accept bring-your-own-weights via
-    /// `$QSM_MODEL_DIR`.
-    Pending,
 }
 
 /// One weight file a model needs at inference time (an exported `.onnx`, plus
@@ -171,10 +166,9 @@ pub struct WeightFile {
     /// Filename used as the local cache key. Also the name looked up under
     /// `$QSM_MODEL_DIR`.
     pub name: &'static str,
-    /// Direct download URL (OSF/Hugging Face/…). Empty while [`WeightStatus::Pending`].
+    /// Direct download URL (OSF/Hugging Face/…).
     pub url: &'static str,
     /// Lowercase hex SHA-256 of the file, for integrity and cache validation.
-    /// Empty while [`WeightStatus::Pending`].
     pub sha256: &'static str,
     /// File size in bytes (0 if not yet known).
     pub bytes: u64,
@@ -465,8 +459,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 ///
 /// `file_name` is the registry's [`WeightFile::name`] (e.g. `"xqsm.onnx"`; for a multi-file
 /// model such as NeXtQSM, supply each of its [`ModelSpec::files`]). The bytes are checked
-/// against the registry's SHA-256 and refused on a mismatch; a file whose model is
-/// [`WeightStatus::Pending`] has no hash yet and is taken as given, as `$QSM_MODEL_DIR` is.
+/// against the registry's SHA-256 and refused on a mismatch; a file with no hash in the
+/// registry is taken as given, as `$QSM_MODEL_DIR` is.
 ///
 /// This is how a host without a file system (a browser, `wasm32-unknown-unknown`) runs the
 /// deep-learning stages: fetch each file the run needs, call this, then call the pipeline
