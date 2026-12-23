@@ -2092,8 +2092,13 @@ fn test_pipeline_qsmart() {
     challenge.print_ci_metrics(elapsed);
     common::save_center_slices(&chi_qsmart, &common::valid_support(&chi_qsmart, &data.mask), data.dims, "pipeline_qsmart");
 
+    // Floors from the measured values with a margin: correlation 0.350, XSIM 0.126 (CI run
+    // 51305704395, 2026-12-23). The authors' QSMART (MATLAB, end to end) scores correlation 0.378,
+    // XSIM 0.143 on this phantom (QSM-CI results, runs 739/740, 2026-12-15), so the earlier 0.5
+    // was a floor no QSMART reaches here.
     assert!(res.nrmse < 0.8, "QSMART NRMSE too high: {}", res.nrmse);
-    assert!(res.correlation > 0.5, "QSMART correlation too low: {}", res.correlation);
+    assert!(res.correlation > 0.33, "QSMART correlation too low: {}", res.correlation);
+    assert!(res.xsim > 0.11, "QSMART XSIM too low: {}", res.xsim);
 }
 
 /// QSMART via run_qsmart using Tikhonov as the inner dipole inversion (the best
@@ -2113,8 +2118,10 @@ fn test_pipeline_qsmart_tikhonov() {
     challenge.print_ci_metrics(elapsed);
     common::save_center_slices(&chi_qsmart, &common::valid_support(&chi_qsmart, &data.mask), data.dims, "pipeline_qsmart_tikhonov");
 
+    // Measured: correlation 0.331, XSIM 0.123 (CI run 51305704395); see `test_pipeline_qsmart`.
     assert!(res.nrmse < 0.8, "QSMART-Tikhonov NRMSE too high: {}", res.nrmse);
-    assert!(res.correlation > 0.5, "QSMART-Tikhonov correlation too low: {}", res.correlation);
+    assert!(res.correlation > 0.31, "QSMART-Tikhonov correlation too low: {}", res.correlation);
+    assert!(res.xsim > 0.11, "QSMART-Tikhonov XSIM too low: {}", res.xsim);
 }
 
 // ============================================================================
