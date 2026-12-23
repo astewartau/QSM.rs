@@ -63,7 +63,7 @@
 use crate::fft::Fft3dWorkspace;
 use crate::utils::apply_mask_zero;
 use crate::{EchoTime, Grid};
-use super::admm::{prepare_fansi_kernel, FansiKernel};
+use super::admm::{fansi_magnitude_weight_by, fansi_ppm_to_rad, prepare_fansi_kernel, FansiKernel};
 use num_complex::Complex64;
 
 /// NDI algorithm parameters
@@ -280,23 +280,13 @@ pub fn ndi(
     let (mut fft_ws, k_kernel) = prepare_fansi_kernel(grid, bdir, params.kernel);
 
     // ppm -> radians, as FANSI expects.
-    // FANSI's scripts use `gyro = 2*pi*42.58`; QSM.rs uses GAMMA_BAR_MHZ_PER_T, which is closer
-    // to the CODATA shielded-proton value (see `crate::constants`).
-    let ppm_to_rad = 2.0 * std::f64::consts::PI * crate::constants::GAMMA_BAR_MHZ_PER_T * params.b0 * params.te.seconds(&params.echo_times, "NDI");
+    let ppm_to_rad = fansi_ppm_to_rad(params.b0, params.te.seconds(&params.echo_times, "NDI"));
     let phase: Vec<f64> = local_field.iter().map(|&f| f * ppm_to_rad).collect();
 
     // W = min(2*mask*mag/max(mag), 1) (FANSI script_invivo.m), squared as in ndi.m; the scale
     // is `params.weight_norm` (default the global max, as there).
     let mag_max = params.weight_norm.scale(magnitude, mask);
-    let w: Vec<f64> = (0..n)
-        .map(|i| {
-            if mask[i] == 0 || mag_max <= 0.0 {
-                return 0.0;
-            }
-            let v = (2.0 * magnitude[i] / mag_max).min(1.0);
-            v * v
-        })
-        .collect();
+    let w: Vec<f64> = fansi_magnitude_weight_by(mask, magnitude, mag_max).into_iter().map(|v| v * v).collect();
     let stop_masks = params.auto_stop.then(|| auto_stop_masks(grid, &k_kernel));
 
     let mut x = vec![0.0f64; n];

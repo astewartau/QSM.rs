@@ -58,9 +58,8 @@
 //! The facts above that a configuration can depart from are published as rules in
 //! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `fansi.no-laplacian-multi-echo`, `l1qsm.te-first`.
 
-use crate::inversion::admm::{fansi_magnitude_weight, fansi_ppm_to_rad, fansi_unit_ee2, prepare_fansi_kernel, FansiKernel};
-use crate::utils::gradient::{bdiv_inplace, fgrad_inplace};
-use crate::utils::{apply_mask_zero, shrink};
+use crate::inversion::admm::{fansi_chi_denominator, fansi_magnitude_weight, fansi_ppm_to_rad, fansi_unit_ee2, prepare_fansi_kernel, FansiKernel, FansiTv};
+use crate::utils::{apply_mask_zero, vec_norm};
 use crate::{EchoTime, Grid};
 use num_complex::Complex64;
 
@@ -139,11 +138,6 @@ impl Default for L1QsmParams {
     }
 }
 
-/// L2 norm of a real slice.
-fn norm2(v: &[f64]) -> f64 {
-    v.iter().map(|&a| a * a).sum::<f64>().sqrt()
-}
-
 /// L1-QSM nonlinear dipole inversion.
 ///
 /// # Arguments
@@ -169,10 +163,6 @@ pub fn l1qsm(
     let n = grid.n_total();
 
     let (mut fft_ws, k) = prepare_fansi_kernel(grid, bdir, params.kernel);
-    // FANSI's E1..E3 are unit-spacing differences.
-    let ee2 = fansi_unit_ee2(grid.dims);
-    let ugrid = Grid::new(grid.nx(), grid.ny(), grid.nz(), 1.0, 1.0, 1.0);
-    let grid = &ugrid;
 
     // ppm -> radians, as nlL1TV.m expects; W = lambda * normalised magnitude (or mask).
     let ppm_to_rad = fansi_ppm_to_rad(params.b0, params.te.seconds(&params.echo_times, "L1-QSM"));
@@ -192,18 +182,15 @@ pub fn l1qsm(
     let mu2 = params.mu2;
     let mu3 = params.mu3;
     let alpha_over_mu = params.alpha1 / mu1;
+    // FANSI's E1..E3 are unit-spacing differences.
+    let den = fansi_chi_denominator(&k, &fansi_unit_ee2(grid.dims), mu1, mu2, 0.0);
 
     // ADMM variables.
     let mut x = vec![0.0f64; n];
     let mut x_prev = vec![0.0f64; n];
 
     // Gradient-consistency split (real).
-    let mut z_dx = vec![0.0f64; n];
-    let mut z_dy = vec![0.0f64; n];
-    let mut z_dz = vec![0.0f64; n];
-    let mut s_dx = vec![0.0f64; n];
-    let mut s_dy = vec![0.0f64; n];
-    let mut s_dz = vec![0.0f64; n];
+    let mut tv = FansiTv::new(grid.dims);
 
     // Fidelity-consistency split (real phase auxiliary) and its multiplier.
     // isPrecond=true: z2 = W .* phase / max(W)
@@ -221,18 +208,9 @@ pub fn l1qsm(
     let mut s3 = vec![Complex64::new(0.0, 0.0); n];
 
     // Reusable buffers.
-    let mut fdiv = vec![Complex64::new(0.0, 0.0); n];
-    let mut fd2 = vec![Complex64::new(0.0, 0.0); n];
     let mut xhat = vec![Complex64::new(0.0, 0.0); n];
     let mut fx = vec![Complex64::new(0.0, 0.0); n];
 
-    let mut gxc = vec![0.0f64; n];
-    let mut gyc = vec![0.0f64; n];
-    let mut gzc = vec![0.0f64; n];
-    let mut x_dx = vec![0.0f64; n];
-    let mut x_dy = vec![0.0f64; n];
-    let mut x_dz = vec![0.0f64; n];
-    let mut div = vec![0.0f64; n];
     let mut dx = vec![0.0f64; n]; // Dx = real(ifft(k .* fft(x)))
     let mut rhs_z2 = vec![0.0f64; n];
     let mut diff = vec![0.0f64; n];
@@ -240,38 +218,11 @@ pub fn l1qsm(
     for t in 0..params.max_iter {
         progress(t + 1, params.max_iter);
 
-        // ---- x-subproblem (gradient consistency) --------------------------
-        // gradient side: mu1 * sum(E_t .* fft(z_d - s_d)) == mu1 * fft(bdiv(z_d - s_d))
+        // ---- x-subproblem: fidelity side mu2 * conj(K) .* fft(z2 - s2) (K real) ----
         for i in 0..n {
-            gxc[i] = z_dx[i] - s_dx[i];
-            gyc[i] = z_dy[i] - s_dy[i];
-            gzc[i] = z_dz[i] - s_dz[i];
+            xhat[i] = Complex64::new(z2[i] - s2[i], 0.0);
         }
-        bdiv_inplace(&mut div, &gxc, &gyc, &gzc, grid);
-        for i in 0..n {
-            fdiv[i] = Complex64::new(div[i], 0.0);
-        }
-        fft_ws.fft3d(&mut fdiv);
-
-        // fidelity side: mu2 * conj(K) .* fft(z2 - s2); K real so conj(K) = K,
-        // applied after the FFT below.
-        for i in 0..n {
-            fd2[i] = Complex64::new(z2[i] - s2[i], 0.0);
-        }
-        fft_ws.fft3d(&mut fd2);
-
-        // Combine in k-space.
-        for i in 0..n {
-            // Minus on the gradient term: adjoint of crate `fgrad` is `-bdiv` (matches
-            // QSM.rs TV-ADMM). `+bdiv` doubles the effective regularization. See fansi.rs.
-            let num = -mu1 * fdiv[i] + mu2 * k[i] * fd2[i];
-            // Guard the dipole null-space (DC/singular bins): both dipole kernel
-            // and Laplacian vanish there. Zero it instead of dividing FFT
-            // round-off by ~0, which would otherwise create a huge DC pedestal.
-            let den = mu2 * k[i] * k[i] + mu1 * ee2[i];
-            xhat[i] = if den > 1e-20 { num / den } else { Complex64::new(0.0, 0.0) };
-        }
-        fft_ws.ifft3d(&mut xhat);
+        tv.chi_update(&mut fft_ws, &k, &den, mu1, mu2, &mut xhat);
         x_prev.copy_from_slice(&x);
         for i in 0..n {
             x[i] = xhat[i].re;
@@ -282,7 +233,7 @@ pub fn l1qsm(
         for i in 0..n {
             diff[i] = x[i] - x_prev[i];
         }
-        let x_update = 100.0 * norm2(&diff) / norm2(&x);
+        let x_update = 100.0 * vec_norm(&diff) / vec_norm(&x);
         if x_update < params.tol_update || x_update.is_nan() {
             progress(t + 1, t + 1);
             break;
@@ -298,17 +249,7 @@ pub fn l1qsm(
             fx[i] = Complex64::new(x[i], 0.0);
         }
         fft_ws.fft3d(&mut fx);
-
-        // x_d{x,y,z} = fgrad(x)
-        fgrad_inplace(&mut x_dx, &mut x_dy, &mut x_dz, &x, grid);
-        for i in 0..n {
-            z_dx[i] = shrink(x_dx[i] + s_dx[i], alpha_over_mu);
-            z_dy[i] = shrink(x_dy[i] + s_dy[i], alpha_over_mu);
-            z_dz[i] = shrink(x_dz[i] + s_dz[i], alpha_over_mu);
-            s_dx[i] += x_dx[i] - z_dx[i];
-            s_dy[i] += x_dy[i] - z_dy[i];
-            s_dz[i] += x_dz[i] - z_dz[i];
-        }
+        tv.update(&x, alpha_over_mu);
 
         // ---- L1 fidelity proximal (z3) ------------------------------------
         // Y3 = exp(1i*z2) - IS + s3 ;  z3 = soft_threshold_complex(Y3, W/mu3)
@@ -362,7 +303,7 @@ pub fn l1qsm(
         let mut update = vec![0.0f64; n];
         while delta > params.tol_delta && inn < 4 {
             inn += 1;
-            let norm_old = norm2(&z2);
+            let norm_old = vec_norm(&z2);
 
             for i in 0..n {
                 let a = z2[i] - yphase[i];
@@ -392,7 +333,7 @@ pub fn l1qsm(
             }
 
             let delta_new = if norm_old > 0.0 {
-                norm2(&update) / norm_old
+                vec_norm(&update) / norm_old
             } else {
                 0.0
             };

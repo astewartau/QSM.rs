@@ -68,9 +68,8 @@
 //! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `hdqsm.bg-pdf`.
 
 use num_complex::Complex64;
-use crate::inversion::admm::{fansi_unit_ee2, prepare_fansi_kernel, FansiKernel};
-use crate::utils::gradient::{bdiv_inplace, fgrad_inplace};
-use crate::utils::{apply_mask_zero, shrink};
+use crate::inversion::admm::{fansi_chi_denominator, fansi_unit_ee2, prepare_fansi_kernel, FansiKernel, FansiTv};
+use crate::utils::{apply_mask_zero, shrink, vec_norm};
 use crate::Grid;
 
 /// HD-QSM algorithm parameters.
@@ -153,17 +152,11 @@ pub fn hdqsm_magnitude(echoes: &[f64], echo_times: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// L2 norm of a slice.
-#[inline]
-fn norm2(v: &[f64]) -> f64 {
-    v.iter().map(|&x| x * x).sum::<f64>().sqrt()
-}
-
 /// Percent update `100 * ||x - x_prev|| / ||x||`.
 #[inline]
 fn percent_update(x: &[f64], x_prev: &[f64]) -> f64 {
     let diff: f64 = x.iter().zip(x_prev).map(|(&a, &b)| (a - b) * (a - b)).sum::<f64>().sqrt();
-    let nx = norm2(x);
+    let nx = vec_norm(x);
     if nx > 0.0 { 100.0 * diff / nx } else { 0.0 }
 }
 
@@ -219,11 +212,6 @@ pub fn hdqsm(
     // HDQSM.m's finite differences are on unit spacing whatever the voxel size
     // (E_j = 1 - exp(2*pi*i*k_j/N_j)); the dipole kernel keeps the voxel size.
     let ee2 = fansi_unit_ee2(grid.dims);
-    let ugrid = Grid::new(grid.nx(), grid.ny(), grid.nz(), 1.0, 1.0, 1.0);
-    // K2 = abs(kernel).^2 = k^2 (kernel is real). mu*EE2 is added per stage.
-    let denom_base: Vec<f64> = k.iter()
-        .map(|&kk| 1e-30 + params.mu2 * kk * kk)
-        .collect();
 
     // weight = mask.*(mag/max(mag(:))) (HDQSM.m usage example); the mask when there is no
     // magnitude.
@@ -250,32 +238,13 @@ pub fn hdqsm(
     // Working buffers.
     let mut x = vec![0.0f64; n];
     let mut x_prev = vec![0.0f64; n];
-
-    let mut z_dx = vec![0.0f64; n];
-    let mut z_dy = vec![0.0f64; n];
-    let mut z_dz = vec![0.0f64; n];
-    let mut s_dx = vec![0.0f64; n];
-    let mut s_dy = vec![0.0f64; n];
-    let mut s_dz = vec![0.0f64; n];
-    let mut x_dx = vec![0.0f64; n];
-    let mut x_dy = vec![0.0f64; n];
-    let mut x_dz = vec![0.0f64; n];
+    let mut tv = FansiTv::new(grid.dims);
 
     let mut z2 = vec![0.0f64; n];
     let mut s2 = vec![0.0f64; n];
     let mut dx = vec![0.0f64; n]; // Dx = real(ifft(K.*Fx))
 
-    let mut div = vec![0.0f64; n];
-    let mut gx = vec![0.0f64; n];
-    let mut gy = vec![0.0f64; n];
-    let mut gz = vec![0.0f64; n];
-
     let mut cbuf = vec![Complex64::new(0.0, 0.0); n];
-    let mut fdiv = vec![Complex64::new(0.0, 0.0); n];
-    let mut fdt = vec![Complex64::new(0.0, 0.0); n];
-
-    // ---- Helper closures cannot capture &mut fft_ws + buffers simultaneously,
-    //      so the x-subproblem is inlined below. ----
 
     // =========================================================================
     // STAGE 1: L1 data fidelity.
@@ -287,7 +256,7 @@ pub fn hdqsm(
         let ll = alpha / mu;
 
         // Denominator for stage 1: eps + mu2*K2 + mu*EE2.
-        let denom: Vec<f64> = (0..n).map(|i| denom_base[i] + mu * ee2[i]).collect();
+        let denom = fansi_chi_denominator(&k, &ee2, mu, mu2, 1e-30);
 
         // Wy = input.
         let wy = local_field;
@@ -297,37 +266,9 @@ pub fn hdqsm(
 
             // Dt_kspace_arg = z2 - s2 + Wy.
             for i in 0..n {
-                gx[i] = z2[i] - s2[i] + wy[i]; // reuse gx as dt_arg scratch
+                cbuf[i] = Complex64::new(z2[i] - s2[i] + wy[i], 0.0);
             }
-            // fft(dt_arg) -> fdt
-            for (c, &v) in fdt.iter_mut().zip(gx.iter()) {
-                *c = Complex64::new(v, 0.0);
-            }
-            fft_ws.fft3d(&mut fdt);
-
-            // fft(bdiv(z_d - s_d)) -> fdiv
-            for i in 0..n {
-                gx[i] = z_dx[i] - s_dx[i];
-                gy[i] = z_dy[i] - s_dy[i];
-                gz[i] = z_dz[i] - s_dz[i];
-            }
-            bdiv_inplace(&mut div, &gx, &gy, &gz, &ugrid);
-            for (c, &v) in fdiv.iter_mut().zip(div.iter()) {
-                *c = Complex64::new(v, 0.0);
-            }
-            fft_ws.fft3d(&mut fdiv);
-
-            // num = mu*fdiv + mu2*conj(K)*fdt  (K real -> conj(K)=K); divide by denom.
-            // Guard the dipole null-space (DC/singular bins): denom -> ~0 there
-            // (dipole kernel and Laplacian both vanish). Zero it instead of
-            // dividing FFT round-off by ~0, which would create a huge DC pedestal.
-            for i in 0..n {
-                // Minus on the gradient term: adjoint of crate `fgrad` is `-bdiv` (matches
-                // QSM.rs TV-ADMM). `+bdiv` doubles the effective regularization. See fansi.rs.
-                let num = -fdiv[i] * mu + fdt[i] * (mu2 * k[i]);
-                cbuf[i] = if denom[i] > 1e-20 { num / denom[i] } else { Complex64::new(0.0, 0.0) };
-            }
-            fft_ws.ifft3d(&mut cbuf);
+            tv.chi_update(&mut fft_ws, &k, &denom, mu, mu2, &mut cbuf);
             for i in 0..n {
                 x[i] = cbuf[i].re;
             }
@@ -336,20 +277,8 @@ pub fn hdqsm(
             progress(global_iter, total_iter);
 
             if t < params.max_iter_l1 - 1 {
-                // fgrad(x) -> x_d
-                fgrad_inplace(&mut x_dx, &mut x_dy, &mut x_dz, &x, &ugrid);
-                // z_d = shrink(x_d + s_d, ll); s_d += x_d - z_d.
-                for i in 0..n {
-                    let ax = x_dx[i] + s_dx[i];
-                    let ay = x_dy[i] + s_dy[i];
-                    let az = x_dz[i] + s_dz[i];
-                    z_dx[i] = shrink(ax, ll);
-                    z_dy[i] = shrink(ay, ll);
-                    z_dz[i] = shrink(az, ll);
-                    s_dx[i] += x_dx[i] - z_dx[i];
-                    s_dy[i] += x_dy[i] - z_dy[i];
-                    s_dz[i] += x_dz[i] - z_dz[i];
-                }
+                // z_d = shrink(grad x + s_d, ll); s_d += grad x - z_d.
+                tv.update(&x, ll);
 
                 // Dx = real(ifft(K.*Fx))
                 apply_dipole(&mut fft_ws, &k, &x, &mut cbuf, &mut dx);
@@ -394,7 +323,7 @@ pub fn hdqsm(
         let ll = alpha / mu;
 
         // Denominator for stage 2: eps + mu2*K2 + mu*EE2.
-        let denom: Vec<f64> = (0..n).map(|i| denom_base[i] + mu * ee2[i]).collect();
+        let denom = fansi_chi_denominator(&k, &ee2, mu, mu2, 1e-30);
 
         // weight = weight.*weight.*(1-dphi).*(1-dphi).
         let weight: Vec<f64> = (0..n).map(|i| {
@@ -406,28 +335,14 @@ pub fn hdqsm(
         let wy: Vec<f64> = (0..n).map(|i| weight[i] * local_field[i] / (weight[i] + mu2)).collect();
 
         // Reset dual/aux for stage 2 (x carried over).
-        for i in 0..n {
-            z_dx[i] = 0.0; z_dy[i] = 0.0; z_dz[i] = 0.0;
-            s_dx[i] = 0.0; s_dy[i] = 0.0; s_dz[i] = 0.0;
-            s2[i] = 0.0;
-        }
+        tv.reset();
+        s2.fill(0.0);
 
         for _t in 0..params.max_iter_l2 {
             x_prev.copy_from_slice(&x);
 
             // z/s updates BEFORE the x-update (unlike stage 1).
-            fgrad_inplace(&mut x_dx, &mut x_dy, &mut x_dz, &x, &ugrid);
-            for i in 0..n {
-                let ax = x_dx[i] + s_dx[i];
-                let ay = x_dy[i] + s_dy[i];
-                let az = x_dz[i] + s_dz[i];
-                z_dx[i] = shrink(ax, ll);
-                z_dy[i] = shrink(ay, ll);
-                z_dz[i] = shrink(az, ll);
-                s_dx[i] += x_dx[i] - z_dx[i];
-                s_dy[i] += x_dy[i] - z_dy[i];
-                s_dz[i] += x_dz[i] - z_dz[i];
-            }
+            tv.update(&x, ll);
 
             // Dx = real(ifft(K.*Fx))
             apply_dipole(&mut fft_ws, &k, &x, &mut cbuf, &mut dx);
@@ -439,32 +354,9 @@ pub fn hdqsm(
 
             // x update. Dt_kspace_arg = z2 - s2.
             for i in 0..n {
-                gx[i] = z2[i] - s2[i];
+                cbuf[i] = Complex64::new(z2[i] - s2[i], 0.0);
             }
-            for (c, &v) in fdt.iter_mut().zip(gx.iter()) {
-                *c = Complex64::new(v, 0.0);
-            }
-            fft_ws.fft3d(&mut fdt);
-
-            for i in 0..n {
-                gx[i] = z_dx[i] - s_dx[i];
-                gy[i] = z_dy[i] - s_dy[i];
-                gz[i] = z_dz[i] - s_dz[i];
-            }
-            bdiv_inplace(&mut div, &gx, &gy, &gz, &ugrid);
-            for (c, &v) in fdiv.iter_mut().zip(div.iter()) {
-                *c = Complex64::new(v, 0.0);
-            }
-            fft_ws.fft3d(&mut fdiv);
-
-            for i in 0..n {
-                // Minus on the gradient term: adjoint of crate `fgrad` is `-bdiv` (matches
-                // QSM.rs TV-ADMM). `+bdiv` doubles the effective regularization. See fansi.rs.
-                let num = -fdiv[i] * mu + fdt[i] * (mu2 * k[i]);
-                // Guard the dipole null-space (DC/singular bins) — see stage 1.
-                cbuf[i] = if denom[i] > 1e-20 { num / denom[i] } else { Complex64::new(0.0, 0.0) };
-            }
-            fft_ws.ifft3d(&mut cbuf);
+            tv.chi_update(&mut fft_ws, &k, &denom, mu, mu2, &mut cbuf);
             for i in 0..n {
                 x[i] = cbuf[i].re;
             }

@@ -120,9 +120,8 @@
 //! The facts above that a configuration can depart from are published as rules in
 //! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `fansi.no-laplacian-multi-echo`, `whqsm.flat-weight-te-spacing`, `whqsm.magnitude-weight-te-spacing`, `whqsm.single-echo-alpha1`, `whqsm.single-echo-mu1`.
 
-use crate::inversion::admm::{fansi_unit_ee2, prepare_fansi_kernel, FansiKernel};
-use crate::utils::gradient::{bdiv_inplace, fgrad_inplace};
-use crate::utils::{apply_mask_zero, shrink};
+use crate::inversion::admm::{fansi_chi_denominator, fansi_ppm_to_rad, fansi_unit_ee2, prepare_fansi_kernel, FansiKernel, FansiTv};
+use crate::utils::{apply_mask_zero, vec_norm};
 use crate::{EchoTime, Grid};
 use num_complex::Complex64;
 
@@ -277,12 +276,6 @@ impl Default for WhQsmParams {
     }
 }
 
-/// L2 norm of a real vector.
-#[inline]
-fn norm(v: &[f64]) -> f64 {
-    v.iter().map(|&a| a * a).sum::<f64>().sqrt()
-}
-
 /// Weak-Harmonic QSM dipole inversion.
 ///
 /// Jointly estimates the susceptibility map and a residual harmonic
@@ -327,7 +320,6 @@ pub fn whqsm(
     // divergence below run on a unit-voxel grid too; only the dipole kernel uses the voxel size.
     let (mut fft_ws, k) = prepare_fansi_kernel(grid, bdir, params.kernel);
     let ee2 = fansi_unit_ee2(grid.dims);
-    let ugrid = Grid::new(grid.nx(), grid.ny(), grid.nz(), 1.0, 1.0, 1.0);
 
     let mask_f: Vec<f64> = mask.iter().map(|&m| if m != 0 { 1.0 } else { 0.0 }).collect();
 
@@ -367,15 +359,11 @@ pub fn whqsm(
         .collect();
 
     // ppm -> radians, as WH_nlTV.m expects.
-    // FANSI's scripts use `gyro = 2*pi*42.58`; QSM.rs uses GAMMA_BAR_MHZ_PER_T, which is closer
-    // to the CODATA shielded-proton value (see `crate::constants`).
-    let ppm_to_rad = 2.0 * std::f64::consts::PI * crate::constants::GAMMA_BAR_MHZ_PER_T * params.b0 * params.te.seconds(&params.echo_times, "WH-QSM");
+    let ppm_to_rad = fansi_ppm_to_rad(params.b0, params.te.seconds(&params.echo_times, "WH-QSM"));
     let phase: Vec<f64> = local_field.iter().map(|&f| f * ppm_to_rad).collect();
 
     // Denominator for x-subproblem: 1e-30 + mu2*k^2 + mu*ee2
-    let x_denom: Vec<f64> = (0..n)
-        .map(|i| 1e-30 + mu2 * k[i] * k[i] + mu * ee2[i])
-        .collect();
+    let x_denom = fansi_chi_denominator(&k, &ee2, mu, mu2, 1e-30);
     // Denominator for phi_h subproblem: eps + mu2 + muh*ee2^2
     let phi_denom: Vec<f64> = (0..n)
         .map(|i| 1e-30 + mu2 + muh * ee2[i] * ee2[i])
@@ -383,12 +371,7 @@ pub fn whqsm(
 
     // State variables.
     let mut x = vec![0.0f64; n];
-    let mut z_dx = vec![0.0f64; n];
-    let mut z_dy = vec![0.0f64; n];
-    let mut z_dz = vec![0.0f64; n];
-    let mut s_dx = vec![0.0f64; n];
-    let mut s_dy = vec![0.0f64; n];
-    let mut s_dz = vec![0.0f64; n];
+    let mut tv = FansiTv::new(grid.dims);
 
     let mut phi_h = vec![0.0f64; n];
     let mut z_h = vec![0.0f64; n];
@@ -403,10 +386,6 @@ pub fn whqsm(
     let mut cbuf2 = vec![Complex64::new(0.0, 0.0); n]; // second complex scratch
     let mut fx = vec![Complex64::new(0.0, 0.0); n]; // Fx = fft(x)
     let mut real_scratch = vec![0.0f64; n];
-    let mut gx = vec![0.0f64; n];
-    let mut gy = vec![0.0f64; n];
-    let mut gz = vec![0.0f64; n];
-    let mut dg = vec![0.0f64; n]; // divergence buffer
     let mut dx_real = vec![0.0f64; n]; // Dx = real(ifft(k .* Fx))
     let mut ee2_phi = vec![0.0f64; n]; // real(ifft(EE2 .* Fphi_h))
 
@@ -414,46 +393,20 @@ pub fn whqsm(
         progress(t + 1, params.max_iter);
 
         // --- x-subproblem (masked) ---
-        // numerator k-space = mu * fft(bdiv(z_d - s_d)) + K .* fft(z2 - s2 - phi_h)
-        // x = mask .* real(ifft( numerator ./ x_denom ))
-
-        // bdiv(z_d - s_d) in real space, then fft.
-        for i in 0..n {
-            gx[i] = z_dx[i] - s_dx[i];
-            gy[i] = z_dy[i] - s_dy[i];
-            gz[i] = z_dz[i] - s_dz[i];
-        }
-        bdiv_inplace(&mut dg, &gx, &gy, &gz, &ugrid);
-        for i in 0..n {
-            cbuf[i] = Complex64::new(dg[i], 0.0);
-        }
-        fft_ws.fft3d(&mut cbuf); // cbuf = fft(bdiv(z_d - s_d))
-
-        // Dt_kspace source in real space = z2 - s2 - phi_h ; fft it.
+        // x = mask .* real(ifft((mu*sum(conj(E).*fft(z_d - s_d)) + mu2*K.*fft(z2 - s2 - phi_h))
+        //     ./ x_denom)). `mu2 *`: not in `WH_nlTV.m:224` (see the module docs, *mu2*). The
+        // null-space guard matters more here than in nlTV: dividing FFT round-off by ~1e-30
+        // blows up and, through the harmonic-field coupling, diverges the whole solve.
         for i in 0..n {
             fx[i] = Complex64::new(z2[i] - s2[i] - phi_h[i], 0.0);
         }
-        fft_ws.fft3d(&mut fx); // fx = fft(z2 - s2 - phi_h)
-
-        // numerator ./ x_denom  (k real -> K.* = k[i] * fx[i]; conj(K)=K since real)
-        for i in 0..n {
-            // Minus on the gradient term: adjoint of crate `fgrad` is `-bdiv` (matches
-            // QSM.rs TV-ADMM). `+bdiv` doubles the effective regularization. See fansi.rs.
-            // `mu2 *`: not in `WH_nlTV.m:224` (see the module docs, *mu2*).
-            let num = -mu * cbuf[i] + mu2 * k[i] * fx[i];
-            // Guard the dipole null-space (DC/singular bins): x_denom -> ~0 there
-            // (both dipole kernel and Laplacian vanish). Zero it instead of
-            // dividing FFT round-off by ~1e-30, which blows up and (via the
-            // harmonic-field coupling) diverges the whole solve.
-            cbuf[i] = if x_denom[i] > 1e-20 { num / x_denom[i] } else { Complex64::new(0.0, 0.0) };
-        }
-        fft_ws.ifft3d(&mut cbuf);
+        tv.chi_update(&mut fft_ws, &k, &x_denom, mu, mu2, &mut fx);
 
         // Compute x_update = 100 * norm(x - x_prev) / norm(x) after updating.
         // Keep old x in real_scratch for the diff.
         real_scratch.copy_from_slice(&x);
         for i in 0..n {
-            x[i] = mask_f[i] * cbuf[i].re;
+            x[i] = mask_f[i] * fx[i].re;
         }
         // x_update.
         let mut diff_norm = 0.0;
@@ -463,7 +416,7 @@ pub fn whqsm(
         }
         let diff_norm = diff_norm.sqrt();
         // As in WH_nlTV.m: 0/0 is NaN when x is all zero, and NaN < tol is false.
-        let x_update = 100.0 * diff_norm / norm(&x);
+        let x_update = 100.0 * diff_norm / vec_norm(&x);
         if x_update < params.tol_update {
             progress(t + 1, t + 1);
             break;
@@ -476,21 +429,8 @@ pub fn whqsm(
             }
             fft_ws.fft3d(&mut fx);
 
-            // Forward gradient of x (== [real(ifft(E1.*Fx)), ...]).
-            fgrad_inplace(&mut gx, &mut gy, &mut gz, &x, &ugrid);
-
-            // z_d = shrink(grad + s_d, alpha_over_mu) ; s_d += grad - z_d.
-            for i in 0..n {
-                let ax = gx[i] + s_dx[i];
-                let ay = gy[i] + s_dy[i];
-                let az = gz[i] + s_dz[i];
-                z_dx[i] = shrink(ax, alpha_over_mu);
-                z_dy[i] = shrink(ay, alpha_over_mu);
-                z_dz[i] = shrink(az, alpha_over_mu);
-                s_dx[i] += gx[i] - z_dx[i];
-                s_dy[i] += gy[i] - z_dy[i];
-                s_dz[i] += gz[i] - z_dz[i];
-            }
+            // z_d = shrink(grad x + s_d, alpha_over_mu) ; s_d += grad x - z_d.
+            tv.update(&x, alpha_over_mu);
 
             // Dx = real(ifft(K .* Fx))
             for i in 0..n {
@@ -513,7 +453,7 @@ pub fn whqsm(
             let mut inn = 0;
             while delta > params.tol_delta && inn < 50 {
                 inn += 1;
-                let norm_old = norm(&z2);
+                let norm_old = vec_norm(&z2);
                 // update = (W.*sin(z2-phase) + mu2*z2 - rhs_z2) ./ (W.*cos(z2-phase) + mu2)
                 let mut upd_norm2 = 0.0;
                 for i in 0..n {
@@ -526,7 +466,9 @@ pub fn whqsm(
                         // mu2*(z2 - rhs/mu2) = 0). See "Newton safeguard" in the module docs.
                         let r = real_scratch[i] / mu2;
                         let b = w[i] / mu2;
-                        let z_new = (z2[i] - numr / denr).clamp(r - b, r + b);
+                        // Comparisons rather than f64::clamp, which panics on NaN bounds.
+                        let next = z2[i] - numr / denr;
+                        let z_new = if next < r - b { r - b } else if next > r + b { r + b } else { next };
                         let u = z2[i] - z_new;
                         z2[i] = z_new;
                         u
