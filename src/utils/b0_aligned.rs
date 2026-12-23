@@ -20,9 +20,9 @@
 //! | BFRnet | none | `bfrnet.rs`: "the network never sees TE/B0/B0-direction" | no: measured no gain (below) |
 //! | NeXtQSM | the data-consistency kernel takes it; the background-removal U-Net and the regulariser do not | `nextqsm.rs` (`dipole_kernel_shifted`) | yes |
 //! | MoDL-QSM | the data-consistency kernel takes it; the CNN prior, which also sees the field, does not | `modl_qsm.rs` (`modl_dipole_kernel`) | yes |
-//! | LPCNN | the data-consistency kernel takes it; the CNN proximal operator does not | `lpcnn.rs` (`lpcnn_dipole_kernel`) | no: measured worse at every tilt (below) |
+//! | LPCNN | the data-consistency kernel takes it; the CNN proximal operator does not | `lpcnn.rs` (`lpcnn_dipole_kernel`) | no: measured worse at every tilt (`lpcnn.rs`, *On a tilted scan*) |
 //! | AutoQSM | none; axial | `autoqsm.rs` | no: it takes the whole field of view without a mask, and this step resamples only the mask's region |
-//! | iQSM+ | yes, a network input (`z_prjs`) | `iqsm_plus.rs` | no |
+//! | iQSM+ | yes, a network input (`z_prjs`) | `iqsm_plus.rs` | no: measured slightly worse at every tilt (`iqsm_plus.rs`, *On a tilted scan*) |
 //! | QSMnetME | yes: resamples into its own training frame | `qsmnetme.rs` (`chisep_frame::TrainingFrame`) | no |
 //!
 //! For NeXtQSM and MoDL-QSM, the network grid's B0 direction, `(0, 0, 1)`, goes to the kernel, so
@@ -95,10 +95,14 @@ use crate::utils::portable_math::{atan2, cos, sin};
 /// why some networks score better at 5° than at 0° on the scan's grid. The comparison at each
 /// tilt is between the same input and truth.
 ///
-/// Left out after measuring (same run): LPCNN, whose kernel already takes the B0 direction, is
-/// worse with the step at every tilt (NRMSE 0.41 % → 0.50 % at 5°, 0.43 % → 0.51 % at 30°, from the
-/// run with trilinear resampling); BFRnet changes little with the tilt (NRMSE 0.48 % at 0°, 0.55 %
-/// at 30°) and the step does not improve it (XSIM 0.791 → 0.779 at 30°).
+/// Left out after measuring: LPCNN and iQSM+, which take the B0 direction, score lower XSIM and
+/// higher NRMSE with the step at every tilt from 5° to 30°, LPCNN by 0.04 to 0.07 XSIM and iQSM+ by
+/// 0.006 to 0.008, with cubic convolution (measured separately; the numbers are in
+/// [`lpcnn`](mod@crate::inversion::lpcnn) and [`iqsm_plus`](mod@crate::inversion::iqsm_plus), *On a
+/// tilted scan*), so they run on the scan's grid with its B0 direction while B0 is closest to its
+/// third axis (resampled to axial otherwise: not measured); BFRnet changes little with
+/// the tilt (NRMSE 0.48 % at 0°, 0.55 % at 30°) and the step does not improve it (XSIM 0.791 →
+/// 0.779 at 30°, same run as the table).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum B0AlignedResampling {
     /// Run on a B0-aligned grid when B0 is tilted to the scan's grid by more than

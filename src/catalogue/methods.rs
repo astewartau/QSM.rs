@@ -392,7 +392,7 @@ pub static METHODS: &[Method] = &[
         citations: &[LI2025IR2QSM], reference: None, models: &["ir2qsm"] },
     Method { id: "lpcnn", stage: Inversion, name: "LPCNN",
         summary: "A deep-learning inversion that alternates a learned denoiser with the dipole model (learned proximal network).",
-        needs: &[Axial], skips: &[],
+        needs: &[], skips: &[],
         citations: &[LAI2020LPCNN], reference: None, models: &["lpcnn"] },
     Method { id: "modl-qsm", stage: Inversion, name: "MoDL-QSM",
         summary: "A deep-learning inversion that alternates a learned denoiser with the dipole model (model-based deep learning).",
@@ -408,7 +408,7 @@ pub static METHODS: &[Method] = &[
         citations: &[GAO2022IQSM], reference: None, models: &["iqsm"] },
     Method { id: "iqsm-plus", stage: Inversion, name: "iQSM+",
         summary: "Like iQSM, for any slice orientation and voxel size: straight from the wrapped phase to susceptibility.",
-        needs: &[Magnitude, Axial], skips: &[Unwrapping, EchoCombination, BackgroundRemoval],
+        needs: &[Magnitude], skips: &[Unwrapping, EchoCombination, BackgroundRemoval],
         citations: &[GAO2024IQSMPLUS], reference: None, models: &["iqsm-plus"] },
     // ---- Additions to an inversion ----
     Method { id: "medi-zero-reference", stage: InversionAddition, name: "MEDI+0",
