@@ -133,7 +133,9 @@
 use std::f64::consts::PI;
 
 use crate::Grid;
-use super::laplacian::{laplacian_unwrap, wrap, LaplacianSolver};
+use super::laplacian::{laplacian_unwrap, LaplacianSolver};
+use crate::fft::wrap_angle;
+use crate::utils::connected::{label, Connectivity};
 use super::{
     unwrap_bestpath, unwrap_prelude, unwrap_romeo, BestPathParams, RomeoParams,
     UnwrapMethod,
@@ -178,31 +180,8 @@ impl Default for SliceWiseParams {
 /// traverse: their neighbourhood is the six face neighbours, which in plane is four.
 /// Returns labels (0 = outside the mask) and the number of components.
 fn label_components(mask: &[u8], d0: usize, d1: usize) -> (Vec<u32>, u32) {
-    let mut labels = vec![0u32; mask.len()];
-    let mut next = 0u32;
-    let mut stack: Vec<usize> = Vec::new();
-    for seed in 0..mask.len() {
-        if mask[seed] == 0 || labels[seed] != 0 {
-            continue;
-        }
-        next += 1;
-        labels[seed] = next;
-        stack.push(seed);
-        while let Some(p) = stack.pop() {
-            let (a, b) = (p % d0, p / d0);
-            let mut visit = |q: usize, stack: &mut Vec<usize>| {
-                if mask[q] != 0 && labels[q] == 0 {
-                    labels[q] = next;
-                    stack.push(q);
-                }
-            };
-            if a + 1 < d0 { visit(p + 1, &mut stack); }
-            if a > 0 { visit(p - 1, &mut stack); }
-            if b + 1 < d1 { visit(p + d0, &mut stack); }
-            if b > 0 { visit(p - d0, &mut stack); }
-        }
-    }
-    (labels, next)
+    let (labels, sizes) = label(mask, (d0, d1, 1), Connectivity::Face);
+    (labels, sizes.len() as u32 - 1)
 }
 
 /// Re-anchor a Laplacian solution so it differs from the wrapped phase by whole 2π.
@@ -462,7 +441,7 @@ pub fn enforce_inter_echo_consistency(
             if mask[i] == 0 {
                 continue;
             }
-            let step = wrap(wrapped[e][i] - wrapped[e - 1][i]);
+            let step = wrap_angle(wrapped[e][i] - wrapped[e - 1][i]);
             let excess = (*value - previous[i] - step) / TWO_PI;
             if excess.is_finite() {
                 *value -= TWO_PI * excess.round();
@@ -592,7 +571,7 @@ mod tests {
     }
 
     fn wrap_all(phi: &[f64]) -> Vec<f64> {
-        phi.iter().map(|&v| wrap(v)).collect()
+        phi.iter().map(|&v| wrap_angle(v)).collect()
     }
 
     fn full_mask() -> Vec<u8> {

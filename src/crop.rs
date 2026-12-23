@@ -39,6 +39,8 @@
 //! that padding is worse (finer k-space sampling, boundary further from the object), but nothing
 //! shows it is better either.
 
+use crate::utils::padding::qsmjl_next_fast_fft;
+
 /// A box within a larger grid: where reconstruction actually happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropBox {
@@ -100,28 +102,6 @@ impl CropBox {
         }
         out
     }
-}
-
-/// Smallest size `>= n` whose prime factors are all at most 7 — the radices `rustfft` has
-/// dedicated butterflies for. Sizes with a large prime factor fall back to Bluestein's algorithm
-/// and cost several times more despite holding the same data.
-pub fn next_fft_friendly_size(n: usize) -> usize {
-    if n <= 1 {
-        return n.max(1);
-    }
-    let smooth = |mut m: usize| {
-        for p in [2usize, 3, 5, 7] {
-            while m.is_multiple_of(p) {
-                m /= p;
-            }
-        }
-        m == 1
-    };
-    let mut candidate = n;
-    while !smooth(candidate) {
-        candidate += 1;
-    }
-    candidate
 }
 
 /// Margin in voxels per axis for a margin given in millimetres, at least one voxel where the
@@ -186,7 +166,7 @@ pub fn crop_box_for_mask(
         // Wanted extent: the mask plus its margin, clipped to what actually exists.
         let start = (lo[d] as isize - margin[d] as isize).max(0);
         let end = ((hi[d] + margin[d] + 1) as isize).min(full[d]);
-        let wanted = next_fft_friendly_size((end - start) as usize) as isize;
+        let wanted = qsmjl_next_fast_fft((end - start) as usize) as isize;
         // Centre the FFT-friendly extent on that window. It may reach outside the grid, in which
         // case those voxels are padding — which is safe, since padding only moves the periodic
         // boundary further from the object.
@@ -219,7 +199,7 @@ pub fn fft_pad_box(full_dims: (usize, usize, usize)) -> CropBox {
     let full = [full_dims.0, full_dims.1, full_dims.2];
     let (mut origin, mut dims) = ([0isize; 3], [0usize; 3]);
     for d in 0..3 {
-        let wanted = next_fft_friendly_size(full[d]);
+        let wanted = qsmjl_next_fast_fft(full[d]);
         // Centre the grid in the padded extent so the object stays central.
         origin[d] = -(((wanted - full[d]) / 2) as isize);
         dims[d] = wanted;
@@ -334,13 +314,13 @@ mod tests {
 
     #[test]
     fn fft_friendly_sizes() {
-        assert_eq!(next_fft_friendly_size(339), 343); // 7^3; 339 = 3*113 would hit Bluestein
-        assert_eq!(next_fft_friendly_size(340), 343);
-        assert_eq!(next_fft_friendly_size(256), 256);
-        assert_eq!(next_fft_friendly_size(188), 189); // 27*7
-        assert_eq!(next_fft_friendly_size(1), 1);
+        assert_eq!(qsmjl_next_fast_fft(339), 343); // 7^3; 339 = 3*113 would hit Bluestein
+        assert_eq!(qsmjl_next_fast_fft(340), 343);
+        assert_eq!(qsmjl_next_fast_fft(256), 256);
+        assert_eq!(qsmjl_next_fast_fft(188), 189); // 27*7
+        assert_eq!(qsmjl_next_fast_fft(1), 1);
         for n in 1..2000 {
-            let s = next_fft_friendly_size(n);
+            let s = qsmjl_next_fast_fft(n);
             assert!(s >= n);
             let mut m = s;
             for p in [2, 3, 5, 7] {
@@ -370,7 +350,7 @@ mod tests {
         // On an awkward grid the fallback pads instead of leaving it alone.
         let awkward = (17, 16, 8);
         let b = crop_box_for_mask(&vec![0u8; 17 * 16 * 8], awkward, (1.0, 1.0, 1.0), 4.0);
-        assert!(b.pads() && b.dims.0 == next_fft_friendly_size(17));
+        assert!(b.pads() && b.dims.0 == qsmjl_next_fast_fft(17));
     }
 
     #[test]
@@ -393,7 +373,7 @@ mod tests {
         // This one fits inside the grid, so it should not pad.
         assert!(!b.pads(), "box {:?}+{:?} should stay inside {:?}", b.origin, b.dims, full);
         for d in [b.dims.0, b.dims.1, b.dims.2] {
-            assert_eq!(next_fft_friendly_size(d), d, "{d} should already be FFT-friendly");
+            assert_eq!(qsmjl_next_fast_fft(d), d, "{d} should already be FFT-friendly");
         }
         assert!(b.reduction() > 1.0);
     }
@@ -476,7 +456,7 @@ mod tests {
         assert!(b.dims.0 < full.0, "x should crop, got {}", b.dims.0);
         assert!(b.pads(), "y should pad: {:?}+{:?}", b.origin, b.dims);
         for d in [b.dims.0, b.dims.1, b.dims.2] {
-            assert_eq!(next_fft_friendly_size(d), d, "{d} not FFT-friendly");
+            assert_eq!(qsmjl_next_fast_fft(d), d, "{d} not FFT-friendly");
         }
         // Round trip still restores every voxel the box covers.
         let n = full.0 * full.1 * full.2;

@@ -81,6 +81,7 @@
 use crate::error::InputError;
 use crate::Grid;
 use crate::utils::frangi::{FrangiParams, frangi_filter_3d};
+use crate::utils::ops::median;
 use crate::utils::threshold::graythresh;
 
 /// Parameters for vasculature mask generation
@@ -183,21 +184,6 @@ impl FrangiC {
             }
         }
     }
-}
-
-/// Median, as MATLAB's `median` (the mean of the two middle values for an even count); `None`
-/// when empty. NaNs sort last.
-fn median(v: &mut [f64]) -> Option<f64> {
-    let n = v.len();
-    if n == 0 {
-        return None;
-    }
-    let (_, &mut hi, _) = v.select_nth_unstable_by(n / 2, f64::total_cmp);
-    if n % 2 == 1 {
-        return Some(hi);
-    }
-    let lo = v[..n / 2].iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    Some((lo + hi) / 2.0)
 }
 
 impl Default for VasculatureParams {

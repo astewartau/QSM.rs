@@ -225,7 +225,6 @@ CLASSICAL = [
     "src/utils/gradient.rs",
     "src/utils/mask.rs",
     "src/utils/multi_echo.rs",
-    "src/utils/ops.rs",
     "src/utils/padding.rs",
     "src/utils/qsmart.rs",
     "src/utils/special.rs",

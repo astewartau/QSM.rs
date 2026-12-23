@@ -150,6 +150,7 @@
 
 use std::f64::consts::PI;
 
+use crate::fft::wrap_angle;
 use crate::region_grow::{grow_region_unwrap_from_seed_edges, grow_region_unwrap_full};
 use crate::Grid;
 #[cfg(feature = "parallel")]
@@ -344,18 +345,6 @@ impl RomeoParams {
 }
 
 const TWO_PI: f64 = 2.0 * PI;
-
-/// Wrap angle to [-π, π]
-#[inline]
-fn wrap_angle(angle: f64) -> f64 {
-    let mut a = angle % TWO_PI;
-    if a > PI {
-        a -= TWO_PI;
-    } else if a < -PI {
-        a += TWO_PI;
-    }
-    a
-}
 
 /// Index into a 3D array in Fortran order (column-major, matches NIfTI)
 #[inline(always)]
@@ -1171,7 +1160,9 @@ pub fn correct_multi_echo_wraps(
 ///
 /// Subtracts `2π * median(round(phase / 2π))` from the entire volume,
 /// bringing the median phase closest to 0. Matches ROMEO.jl `correctglobal`.
-fn correct_global_offset(phase: &mut [f64], mask: &[u8]) {
+///
+/// Best-path and PRELUDE use it too: their output has the same freedom, resolved the same way.
+pub(super) fn correct_global_offset(phase: &mut [f64], mask: &[u8]) {
     let mut wraps: Vec<f64> = phase.iter().enumerate()
         .filter(|(i, v)| mask[*i] > 0 && v.is_finite())
         .map(|(_, &v)| (v / TWO_PI).round())

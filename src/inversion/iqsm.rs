@@ -73,6 +73,7 @@ pub(crate) use super::iqsm_echo_weighting::combine_echoes;
 use super::tiled::{tile_cost_of, tile_patch_size, tiled_volume_algorithm, TileConfig};
 use crate::models::TileCost;
 use crate::grid::Grid;
+use crate::utils::morphology::erode_ball;
 use crate::models::onnx::{OnnxModel, OnnxError, Tensor};
 
 /// Runs the network on its input tensors: a whole-volume model (re-planned per shape) or a plan
@@ -179,7 +180,7 @@ pub(crate) fn tiled_echo(
     cost: &TileCost,
     run_patch: impl Fn(&[f64], &[u8], &Grid) -> Result<Vec<f64>, OnnxError> + Sync,
 ) -> Result<Vec<f64>, OnnxError> {
-    let eroded = if eroded_rad > 0 { sphere_erode(mask, grid, eroded_rad) } else { mask.to_vec() };
+    let eroded = if eroded_rad > 0 { erode_ball(mask, grid.dims.0, grid.dims.1, grid.dims.2, eroded_rad) } else { mask.to_vec() };
     tiled_volume_algorithm(phase, &eroded, grid, cost, cfg, run_patch, |_, _| {})
 }
 
@@ -200,7 +201,7 @@ fn iqsm_with(
     assert_eq!(mask.len(), n, "mask length must match grid");
 
     let eroded = if eroded_rad > 0 {
-        sphere_erode(mask, grid, eroded_rad)
+        erode_ball(mask, grid.dims.0, grid.dims.1, grid.dims.2, eroded_rad)
     } else {
         mask.to_vec()
     };
@@ -267,45 +268,4 @@ fn iqsm_with(
         }
     }
     Ok(chi)
-}
-
-/// Binary erosion by a solid sphere of the given radius (voxels), matching
-/// `scipy.ndimage.binary_erosion` with `border_value=0` (out-of-bounds = false).
-pub(crate) fn sphere_erode(mask: &[u8], grid: &Grid, radius: i32) -> Vec<u8> {
-    let (nx, ny, nz) = grid.dims;
-    // Precompute sphere offsets (dx²+dy²+dz² ≤ r²).
-    let r2 = radius * radius;
-    let mut offs: Vec<(i32, i32, i32)> = Vec::new();
-    for dz in -radius..=radius {
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                if dx * dx + dy * dy + dz * dz <= r2 {
-                    offs.push((dx, dy, dz));
-                }
-            }
-        }
-    }
-    let (nxi, nyi, nzi) = (nx as i32, ny as i32, nz as i32);
-    let mut out = vec![0u8; nx * ny * nz];
-    for z in 0..nzi {
-        for y in 0..nyi {
-            for x in 0..nxi {
-                let mut keep = true;
-                for &(dx, dy, dz) in &offs {
-                    let (xx, yy, zz) = (x + dx, y + dy, z + dz);
-                    let inside = xx >= 0 && xx < nxi && yy >= 0 && yy < nyi && zz >= 0 && zz < nzi;
-                    if !inside
-                        || mask[xx as usize + nx * (yy as usize + ny * zz as usize)] == 0
-                    {
-                        keep = false;
-                        break;
-                    }
-                }
-                if keep {
-                    out[x as usize + nx * (y as usize + ny * z as usize)] = 1;
-                }
-            }
-        }
-    }
-    out
 }

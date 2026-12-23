@@ -204,7 +204,7 @@ use crate::grid::Grid;
 use crate::utils::connected::{label, Connectivity};
 use crate::utils::union_find::UnionFind;
 
-use super::bestpath::correct_global_offset;
+use super::romeo::correct_global_offset;
 
 const PI: f64 = std::f64::consts::PI;
 const TWO_PI: f64 = 2.0 * PI;

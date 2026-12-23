@@ -17,6 +17,7 @@
 //! the reference implementation.
 
 use crate::utils::morphology::{erode_mask, fill_holes};
+use crate::utils::ops::median;
 use crate::Grid;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -84,7 +85,8 @@ pub fn signal_gated_erosion(
     let rel: Vec<f64> = (0..n).map(|i| sig[i] / (num[i] / den[i].max(1e-6)).max(1e-6)).collect();
 
     let mut in_mask: Vec<f64> = (0..n).filter(|&i| inside[i]).map(|i| rel[i]).collect();
-    let gate = params.threshold * median(&mut in_mask);
+    let Some(med) = median(&mut in_mask) else { return mask.to_vec() };
+    let gate = params.threshold * med;
 
     // Depth below the ORIGINAL surface, on a padded mask so a brain touching the FOV face
     // (common inferiorly — exactly where this matters) is measured as surface, not interior.
@@ -129,19 +131,6 @@ pub fn signal_gated_erosion(
     // voxels (or the largest, if none is that big).
     let filled = fill_holes(&current, grid, n);
     keep_large_components(&filled, grid.dims, params.min_component)
-}
-
-/// Median with numpy semantics (mean of the two middle values for an even count).
-fn median(v: &mut [f64]) -> f64 {
-    let len = v.len();
-    let mid = len / 2;
-    let (_, &mut hi, _) = v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    if len % 2 == 1 {
-        hi
-    } else {
-        let lo = v[..mid].iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        0.5 * (lo + hi)
-    }
 }
 
 /// `scipy.ndimage` `reflect` boundary (half-sample symmetric: `d c b a | a b c d | d c b a`),
@@ -437,8 +426,8 @@ mod tests {
 
     #[test]
     fn median_matches_numpy() {
-        assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
-        assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), 2.5);
+        assert_eq!(median(&mut [3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), Some(2.5));
     }
 
     /// Ball with uniform signal except (a) a dark wedge reaching in from the -x surface (dropout)

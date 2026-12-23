@@ -604,7 +604,7 @@ fn apply_smv(x: &[f64], s_fft: &[f64], nx: usize, ny: usize, nz: usize) -> Vec<f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unwrap::laplacian::wrap;
+    use crate::fft::wrap_angle;
 
     const N: usize = 16;
 
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn wrapped_phase_is_finite() {
-        let phase: Vec<f64> = (0..N * N * N).map(|i| wrap((i as f64) * 0.1)).collect();
+        let phase: Vec<f64> = (0..N * N * N).map(|i| wrap_angle((i as f64) * 0.1)).collect();
         let mask = vec![1u8; N * N * N];
         let input = HarperellaInput::WrappedPhase { phase: &phase, te_s: 0.02, b0_t: 3.0 };
         assert!(run_h(input, &mask).iter().all(|v| v.is_finite()));
@@ -768,7 +768,7 @@ mod tests {
         let te = 0.007;
         let b0 = 3.0;
         let c = crate::inversion::rad_per_ppm(te, b0);
-        let phase: Vec<f64> = field.iter().map(|f| wrap(f * c)).collect();
+        let phase: Vec<f64> = field.iter().map(|f| wrap_angle(f * c)).collect();
         assert!(max_abs(&field) * c > 2.0 * std::f64::consts::PI, "test field does not wrap");
         let input = HarperellaInput::WrappedPhase { phase: &phase, te_s: te, b0_t: b0 };
         for (from_phase, from_field, name) in [

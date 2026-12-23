@@ -104,8 +104,8 @@ use std::f64::consts::PI;
 
 use crate::error::{check_len, InputError};
 use super::multi_echo::{
-    echo_spacing_problem, fit_ppm_complex, fit_ppm_complex_noise, fit_ppm_complex_std, FitPpmComplexParams,
-    FitPpmComplexResult,
+    echo_spacing_problem, fit_ppm_complex, fit_ppm_complex_gauss_newton, fit_ppm_complex_noise, fit_ppm_complex_std,
+    FitPpmComplexParams, FitPpmComplexResult,
 };
 
 const TWO_PI: f64 = 2.0 * PI;
@@ -304,51 +304,14 @@ pub fn fit_ppm_complex_te(
         p0[i] = ybar - p1[i] * tbar;
     }
 
-    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let tol = norm(&p1) * params.reltol;
-    let mut dp1 = p1.clone();
-    let mut dp0 = vec![0.0f64; n];
     let ai: Vec<(f64, f64, f64)> =
         (0..n).map(|i| normal_inverse_te((0..ne).map(|e| (abs_m[e][i], te[e])))).collect();
 
-    // Weighted Gauss-Newton in rad/s, globally stopped (lines 90-108).
-    let mut iter = 0;
-    while norm(&dp1) > tol && iter < params.max_iter {
-        iter += 1;
-        for i in 0..n {
-            let (mut pr1, mut pr2) = (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0));
-            for e in 0..ne {
-                let t = te[e];
-                let w = abs_m[e][i] * Complex64::new(0.0, p0[i] + p1[i] * t).exp();
-                let g = (Complex64::i() * w).conj();
-                let r = m[e][i] - w;
-                pr1 += g * r;
-                pr2 += (g * t) * r;
-            }
-            let (ai11, ai12, ai22) = ai[i];
-            let d0 = ai11 * pr1.re + ai12 * pr2.re;
-            let d1 = ai12 * pr1.re + ai22 * pr2.re;
-            dp1[i] = if d1.is_nan() { 0.0 } else { d1 };
-            dp0[i] = if d0.is_nan() { 0.0 } else { d0 };
-            p1[i] += dp1[i];
-            p0[i] += dp0[i];
-        }
-    }
+    // Weighted Gauss-Newton in rad/s, globally stopped (lines 90-108), and the residual.
+    let (iter, relres) = fit_ppm_complex_gauss_newton(&m, &abs_m, te, &ai, &mut p0, &mut p1, params);
 
     // dp1 = sqrt(ai22), NaN/Inf to 0, times (TE(2)-TE(1)) (lines 111-113, 123)
     let noise: Vec<f64> = ai.iter().map(|&(_, _, ai22)| fit_ppm_complex_std(ai22) * spacing).collect();
-    let relres: Vec<f64> = (0..n)
-        .map(|i| {
-            let (mut num, mut den) = (0.0f64, 0.0f64);
-            for e in 0..ne {
-                let fit = abs_m[e][i] * Complex64::new(0.0, p0[i] + p1[i] * te[e]).exp();
-                num += (m[e][i] - fit).norm().powi(2);
-                den += abs_m[e][i].powi(2);
-            }
-            let r = num / den;
-            if r.is_nan() { 0.0 } else { r }
-        })
-        .collect();
     // p1 = p1*(TE(2)-TE(1)); wrap to [-pi, pi] (lines 122, 125-126); then undo the conjugate
     let field = p1.iter()
         .map(|&p| {

@@ -22,6 +22,7 @@
 //! from a visited set, for template mode's re-unwrapping of uncertain voxels.
 //! Nothing here depends on voxel size, field strength or orientation.
 
+use crate::fft::wrap_angle;
 use crate::priority_queue::BucketQueue;
 use std::f64::consts::PI;
 
@@ -424,16 +425,7 @@ fn seed_correction(
         }
     }
     // Fallback: wrap to [-π, π]
-    phase[idx] = wrap_to_pi(phase[idx]);
-}
-
-/// Wrap angle to [-π, π].
-#[inline]
-fn wrap_to_pi(x: f64) -> f64 {
-    let mut a = x % TWO_PI;
-    if a > PI { a -= TWO_PI; }
-    else if a < -PI { a += TWO_PI; }
-    a
+    phase[idx] = wrap_angle(phase[idx]);
 }
 
 #[cfg(test)]
@@ -547,11 +539,11 @@ mod tests {
     }
 
     #[test]
-    fn test_wrap_to_pi() {
-        assert!((wrap_to_pi(0.0) - 0.0).abs() < 1e-10);
-        assert!((wrap_to_pi(PI + 0.1) - (-PI + 0.1)).abs() < 1e-10);
-        assert!((wrap_to_pi(-PI - 0.1) - (PI - 0.1)).abs() < 1e-10);
-        assert!((wrap_to_pi(TWO_PI) - 0.0).abs() < 1e-10);
+    fn test_wrap_angle() {
+        assert!((wrap_angle(0.0) - 0.0).abs() < 1e-10);
+        assert!((wrap_angle(PI + 0.1) - (-PI + 0.1)).abs() < 1e-10);
+        assert!((wrap_angle(-PI - 0.1) - (PI - 0.1)).abs() < 1e-10);
+        assert!((wrap_angle(TWO_PI) - 0.0).abs() < 1e-10);
     }
 
     #[test]

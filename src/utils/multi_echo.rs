@@ -74,6 +74,8 @@ impl Default for LinearFitParams {
 use std::f64::consts::PI;
 use crate::Grid;
 use crate::error::{check_len, InputError};
+use crate::fft::wrap_angle;
+use crate::utils::ops::median;
 use crate::unwrap::romeo::{unwrap_romeo, RomeoParams};
 use crate::unwrap::laplacian::{laplacian_unwrap, LaplacianSolver};
 use crate::unwrap::bestpath::{unwrap_bestpath, BestPathParams};
@@ -81,18 +83,6 @@ use crate::unwrap::prelude::unwrap_prelude;
 use crate::unwrap::UnwrapMethod;
 
 const TWO_PI: f64 = 2.0 * PI;
-
-/// Wrap angle to [-π, π]
-#[inline]
-fn wrap_to_pi(angle: f64) -> f64 {
-    let mut a = angle % TWO_PI;
-    if a > PI {
-        a -= TWO_PI;
-    } else if a < -PI {
-        a += TWO_PI;
-    }
-    a
-}
 
 /// Index into 3D array (Fortran/column-major order)
 #[cfg(test)]
@@ -192,7 +182,7 @@ pub fn hermitian_inner_product(
 
     for i in 0..n {
         if mask[i] > 0 {
-            hip_phase[i] = wrap_to_pi(phase2[i] - phase1[i]);
+            hip_phase[i] = wrap_angle(phase2[i] - phase1[i]);
             hip_mag[i] = mag1[i] * mag2[i];
         }
     }
@@ -323,22 +313,7 @@ pub fn phase_offset_removal(
     // mcpc3ds: mask = robustmask(weight)
     let mask = crate::utils::robust_mask(&weight, grid);
 
-    // Unwrap HIP phase
-    let unwrapped_hip = match unwrap_method {
-        UnwrapMethod::Romeo => {
-            unwrap_romeo(&hip_phase, &weight, None, 0.0, 0.0, &mask, &RomeoParams::default(), grid)
-        }
-        UnwrapMethod::Laplacian => {
-            // The HIP is a phase *difference*; removing its harmonic component would
-            // discard part of the offset this function exists to estimate.
-            laplacian_unwrap(&hip_phase, &mask, grid, LaplacianSolver::Dct)
-        }
-        UnwrapMethod::BestPath => {
-            unwrap_bestpath(&hip_phase, &mask, &BestPathParams::default(), grid)
-        }
-        UnwrapMethod::Prelude(params) => unwrap_prelude(&hip_phase, &mask, grid, &params),
-        UnwrapMethod::MediRegionGrowing => crate::unwrap::unwrap_medi_region_growing(&hip_phase, &weight, grid),
-    };
+    let unwrapped_hip = unwrap_hip(unwrap_method, &hip_phase, &weight, &mask, grid);
     drop(hip_phase);
     drop(weight);
 
@@ -361,11 +336,25 @@ pub fn phase_offset_removal(
     let corrected_phases = (0..n_echoes)
         .map(|e| {
             let p = phases[e].as_ref();
-            (0..n_total).map(|i| wrap_to_pi(p[i] - offset[i])).collect()
+            (0..n_total).map(|i| wrap_angle(p[i] - offset[i])).collect()
         })
         .collect();
 
     PhaseOffsetRemoval { phases: corrected_phases, offset, valid }
+}
+
+/// Unwrap the HIP phase inside `mask` with `method` at its default settings; ROMEO and MEDI's
+/// region growing use `weight` (√|HIP|) as the magnitude.
+fn unwrap_hip(method: UnwrapMethod, hip_phase: &[f64], weight: &[f64], mask: &[u8], grid: &Grid) -> Vec<f64> {
+    match method {
+        UnwrapMethod::Romeo => unwrap_romeo(hip_phase, weight, None, 0.0, 0.0, mask, &RomeoParams::default(), grid),
+        // The HIP is a phase *difference*; removing its harmonic component would discard part of
+        // the offset it exists to estimate.
+        UnwrapMethod::Laplacian => laplacian_unwrap(hip_phase, mask, grid, LaplacianSolver::Dct),
+        UnwrapMethod::BestPath => unwrap_bestpath(hip_phase, mask, &BestPathParams::default(), grid),
+        UnwrapMethod::Prelude(params) => unwrap_prelude(hip_phase, mask, grid, &params),
+        UnwrapMethod::MediRegionGrowing => crate::unwrap::unwrap_medi_region_growing(hip_phase, weight, grid),
+    }
 }
 
 /// Box-filter widths approximating a Gaussian of `sigma` (voxels) with `n` passes — the
@@ -586,13 +575,7 @@ pub fn mcpc3ds_combine<P: AsRef<[f64]>, M: AsRef<[f64]>>(
 
     // 2. Robust mask on the HIP weight, then unwrap the HIP phase once.
     let mask = crate::utils::bias_correction::robust_mask(&weight, grid);
-    let unwrapped_hip = match unwrap_method {
-        UnwrapMethod::Romeo => unwrap_romeo(&hip_phase, &weight, None, 0.0, 0.0, &mask, &RomeoParams::default(), grid),
-        UnwrapMethod::Laplacian => laplacian_unwrap(&hip_phase, &mask, grid, LaplacianSolver::Dct),
-        UnwrapMethod::BestPath => unwrap_bestpath(&hip_phase, &mask, &BestPathParams::default(), grid),
-        UnwrapMethod::Prelude(params) => unwrap_prelude(&hip_phase, &mask, grid, &params),
-        UnwrapMethod::MediRegionGrowing => crate::unwrap::unwrap_medi_region_growing(&hip_phase, &weight, grid),
-    };
+    let unwrapped_hip = unwrap_hip(unwrap_method, &hip_phase, &weight, &mask, grid);
     drop(hip_phase);
     drop(weight);
 
@@ -790,7 +773,7 @@ pub fn bipolar_correction<P: AsMut<[f64]> + AsRef<[f64]>>(
         let phase = phase.as_mut();
         for i in 0..n_total {
             if artefact[i].is_finite() {
-                phase[i] = wrap_to_pi(phase[i] - t * artefact[i]);
+                phase[i] = wrap_angle(phase[i] - t * artefact[i]);
             }
         }
     }
@@ -973,109 +956,28 @@ pub fn multi_echo_linear_fit(
     let mut phase_offset = vec![0.0; n_total];
     let mut fit_residual = vec![0.0; n_total];
 
-    if estimate_offset {
-        // Weighted linear fit with intercept: phase = α + β * TE
-        // Using centered data approach for numerical stability
-        //
-        // β = Σ w*(TE - TE_mean)*(phase - phase_mean) / Σ w*(TE - TE_mean)²
-        // α = phase_mean - β * TE_mean (weighted means)
-
-        // Precompute weighted TE mean and sum of squared deviations
-        // (These are per-voxel because weights vary)
-        for v in 0..n_total {
-            if mask[v] == 0 {
-                continue;
-            }
-
-            // Compute weighted means
-            let mut sum_w = 0.0;
-            let mut sum_w_te = 0.0;
-            let mut sum_w_phase = 0.0;
-
-            for e in 0..n_echoes {
-                let w = mags[e].as_ref()[v];
-                sum_w += w;
-                sum_w_te += w * tes[e];
-                sum_w_phase += w * unwrapped_phases[e].as_ref()[v];
-            }
-
-            if sum_w < 1e-10 {
-                continue;
-            }
-
-            let te_mean = sum_w_te / sum_w;
-            let phase_mean = sum_w_phase / sum_w;
-
-            // Compute slope using centered data
-            let mut sum_w_te_centered_sq = 0.0;
-            let mut sum_w_te_centered_phase_centered = 0.0;
-
-            for e in 0..n_echoes {
-                let w = mags[e].as_ref()[v];
-                let te_centered = tes[e] - te_mean;
-                let phase_centered = unwrapped_phases[e].as_ref()[v] - phase_mean;
-                sum_w_te_centered_sq += w * te_centered * te_centered;
-                sum_w_te_centered_phase_centered += w * te_centered * phase_centered;
-            }
-
-            if sum_w_te_centered_sq > 1e-10 {
-                let slope = sum_w_te_centered_phase_centered / sum_w_te_centered_sq;
-                let intercept = phase_mean - slope * te_mean;
-                field[v] = slope;
-                phase_offset[v] = intercept;
-
-                // Compute weighted residual
-                let mut sum_w_resid_sq = 0.0;
-                for e in 0..n_echoes {
-                    let w = mags[e].as_ref()[v];
-                    let predicted = intercept + slope * tes[e];
-                    let diff = unwrapped_phases[e].as_ref()[v] - predicted;
-                    sum_w_resid_sq += w * diff * diff;
-                }
-                // Normalize by sum of weights and number of echoes (matching echofit.m)
-                fit_residual[v] = sum_w_resid_sq / sum_w * n_echoes as f64;
-            }
+    for v in 0..n_total {
+        if mask[v] == 0 {
+            continue;
         }
-    } else {
-        // Weighted linear fit through origin: phase = β * TE
-        // β = Σ w*TE*phase / Σ w*TE²
-        // (matching echofit.m line 40)
+        let w = |e: usize| mags[e].as_ref()[v];
+        let phase = |e: usize| unwrapped_phases[e].as_ref()[v];
+        let Some((slope, intercept, sum_w)) = weighted_line_fit(w, phase, &tes[..n_echoes], estimate_offset) else {
+            continue;
+        };
+        field[v] = slope;
+        phase_offset[v] = intercept;
 
-        for v in 0..n_total {
-            if mask[v] == 0 {
-                continue;
-            }
-
-            let mut sum_w_te_phase = 0.0;
-            let mut sum_w_te_sq = 0.0;
-            let mut sum_w = 0.0;
-
-            for e in 0..n_echoes {
-                let w = mags[e].as_ref()[v];
-                let te = tes[e];
-                let phase = unwrapped_phases[e].as_ref()[v];
-                sum_w_te_phase += w * te * phase;
-                sum_w_te_sq += w * te * te;
-                sum_w += w;
-            }
-
-            if sum_w_te_sq > 1e-10 {
-                let slope = sum_w_te_phase / sum_w_te_sq;
-                field[v] = slope;
-
-                // Compute weighted residual
-                let mut sum_w_resid_sq = 0.0;
-                for e in 0..n_echoes {
-                    let w = mags[e].as_ref()[v];
-                    let predicted = slope * tes[e];
-                    let diff = unwrapped_phases[e].as_ref()[v] - predicted;
-                    sum_w_resid_sq += w * diff * diff;
-                }
-                // Normalize by sum of weights and number of echoes
-                if sum_w > 1e-10 {
-                    fit_residual[v] = sum_w_resid_sq / sum_w * n_echoes as f64;
-                }
-            }
+        // Compute weighted residual
+        let mut sum_w_resid_sq = 0.0;
+        for e in 0..n_echoes {
+            let predicted = if estimate_offset { intercept + slope * tes[e] } else { slope * tes[e] };
+            let diff = phase(e) - predicted;
+            sum_w_resid_sq += w(e) * diff * diff;
+        }
+        // Normalize by sum of weights and number of echoes (matching echofit.m)
+        if estimate_offset || sum_w > 1e-10 {
+            fit_residual[v] = sum_w_resid_sq / sum_w * n_echoes as f64;
         }
     }
 
@@ -1084,6 +986,56 @@ pub fn multi_echo_linear_fit(
         phase_offset,
         fit_residual,
     }
+}
+
+/// One voxel's weighted least-squares line `phase(e) = intercept + slope·tes[e]` with weights
+/// `w(e)`, as `(slope, intercept, Σw)`. With `estimate_offset` it is fitted on data centred on the
+/// weighted means (for numerical stability), the intercept then being `phase_mean − slope·TE_mean`;
+/// without, the line goes through the origin, `slope = Σw·TE·φ / Σw·TE²` (echofit.m line 40), and
+/// the intercept is 0. `None` where `Σw` (with an offset) or the weighted TE spread is below 1e-10.
+fn weighted_line_fit(
+    w: impl Fn(usize) -> f64,
+    phase: impl Fn(usize) -> f64,
+    tes: &[f64],
+    estimate_offset: bool,
+) -> Option<(f64, f64, f64)> {
+    let mut sum_w = 0.0;
+    if estimate_offset {
+        let (mut sum_w_te, mut sum_w_phase) = (0.0, 0.0);
+        for e in 0..tes.len() {
+            let we = w(e);
+            sum_w += we;
+            sum_w_te += we * tes[e];
+            sum_w_phase += we * phase(e);
+        }
+        if sum_w < 1e-10 {
+            return None;
+        }
+        let (te_mean, phase_mean) = (sum_w_te / sum_w, sum_w_phase / sum_w);
+        let (mut sxx, mut sxy) = (0.0, 0.0);
+        for e in 0..tes.len() {
+            let we = w(e);
+            let dt = tes[e] - te_mean;
+            sxx += we * dt * dt;
+            sxy += we * dt * (phase(e) - phase_mean);
+        }
+        if sxx > 1e-10 {
+            let slope = sxy / sxx;
+            return Some((slope, phase_mean - slope * te_mean, sum_w));
+        }
+    } else {
+        let (mut sum_w_te_phase, mut sum_w_te_sq) = (0.0, 0.0);
+        for e in 0..tes.len() {
+            let we = w(e);
+            sum_w_te_phase += we * tes[e] * phase(e);
+            sum_w_te_sq += we * tes[e] * tes[e];
+            sum_w += we;
+        }
+        if sum_w_te_sq > 1e-10 {
+            return Some((sum_w_te_phase / sum_w_te_sq, 0.0, sum_w));
+        }
+    }
+    None
 }
 
 // =========================================================================
@@ -1377,28 +1329,6 @@ fn quantile_in_place(v: &mut [f64], q: f64) -> Option<f64> {
     Some(*m)
 }
 
-/// Median of `v`, which is reordered. `None` if empty.
-///
-/// The true median, averaging the two central values at even length rather than taking the
-/// upper one. That matters where this is applied to a handful of per-echo numbers: with four
-/// echoes and one of them corrupted, the upper-median is the *largest clean* value, which is
-/// the most forgiving possible reference to compare the corrupted one against.
-fn median_in_place(v: &mut [f64]) -> Option<f64> {
-    if v.is_empty() {
-        return None;
-    }
-    let n = v.len();
-    // Linear-time selection, so the per-iteration global scale does not cost a full sort of
-    // every echo at every voxel.
-    let (lower, m, _) = v.select_nth_unstable_by(n / 2, f64::total_cmp);
-    let upper = *m;
-    if n % 2 == 1 {
-        return Some(upper);
-    }
-    let lo = lower.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    Some(0.5 * (lo + upper))
-}
-
 /// Multi-echo fit that downweights echoes which disagree with the rest, and reports which.
 ///
 /// Iteratively reweighted least squares around [`multi_echo_linear_fit`]'s model
@@ -1528,7 +1458,7 @@ pub fn multi_echo_robust_fit(
                 }
             }
         }
-        median_in_place(&mut v).unwrap_or(1.0).max(f64::MIN_POSITIVE)
+        median(&mut v).unwrap_or(1.0).max(f64::MIN_POSITIVE)
     };
 
     let mut robust = vec![vec![1.0f64; n_total]; n_echoes];
@@ -1545,41 +1475,11 @@ pub fn multi_echo_robust_fit(
                 continue;
             }
             let w = |e: usize| mags[e].as_ref()[v] * robust[e][v];
-
-            if params.estimate_offset {
-                let (mut sw, mut swt, mut swp) = (0.0, 0.0, 0.0);
-                for e in 0..n_echoes {
-                    let we = w(e);
-                    sw += we;
-                    swt += we * tes[e];
-                    swp += we * unwrapped_phases[e].as_ref()[v];
-                }
-                if sw < 1e-10 {
-                    continue;
-                }
-                let (te_mean, ph_mean) = (swt / sw, swp / sw);
-                let (mut sxx, mut sxy) = (0.0, 0.0);
-                for e in 0..n_echoes {
-                    let we = w(e);
-                    let dt = tes[e] - te_mean;
-                    sxx += we * dt * dt;
-                    sxy += we * dt * (unwrapped_phases[e].as_ref()[v] - ph_mean);
-                }
-                if sxx > 1e-10 {
-                    slope[v] = sxy / sxx;
-                    intercept[v] = ph_mean - slope[v] * te_mean;
-                }
-            } else {
-                let (mut swtp, mut swtt) = (0.0, 0.0);
-                for e in 0..n_echoes {
-                    let we = w(e);
-                    swtp += we * tes[e] * unwrapped_phases[e].as_ref()[v];
-                    swtt += we * tes[e] * tes[e];
-                }
-                if swtt > 1e-10 {
-                    slope[v] = swtp / swtt;
-                }
-                intercept[v] = 0.0;
+            let phase = |e: usize| unwrapped_phases[e].as_ref()[v];
+            // Where the fit is undefined the previous iteration's line stays.
+            if let Some((s, i, _)) = weighted_line_fit(w, phase, &tes[..n_echoes], params.estimate_offset) {
+                slope[v] = s;
+                intercept[v] = i;
             }
         }
 
@@ -1603,7 +1503,7 @@ pub fn multi_echo_robust_fit(
         // value is thousands of "sigma" out and the loss rejects the entire series. Measuring
         // the scale against the signal it came from is what tells "no noise" apart from "very
         // little noise".
-        let scale = match median_in_place(&mut scratch) {
+        let scale = match median(&mut scratch) {
             Some(m) if 1.4826 * m > 1e-10 * signal_scale => 1.4826 * m,
             // A perfect fit everywhere: nothing to measure, so leave every weight at 1.
             _ => break,
@@ -1713,8 +1613,8 @@ pub fn multi_echo_robust_fit(
         }
         downweighted_fraction.push(low as f64 / n_mask);
         rejected_fraction.push(zero as f64 / n_mask);
-        median_weight.push(median_in_place(&mut weights).unwrap_or(1.0));
-        median_abs_residual_rad.push(median_in_place(&mut resid).unwrap_or(0.0));
+        median_weight.push(median(&mut weights).unwrap_or(1.0));
+        median_abs_residual_rad.push(median(&mut resid).unwrap_or(0.0));
         outlier_score.push(quantile_in_place(&mut zresid, 0.90).unwrap_or(0.0));
     }
     // Flag relative to the series' own median rather than against an absolute rate — see
@@ -2033,22 +1933,49 @@ pub fn fit_ppm_complex(
         }
     }
 
-    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let tol = norm(&p1) * params.reltol;
-    let mut dp1 = p1.clone();
-    let mut dp0 = vec![0.0f64; n];
     let ai: Vec<(f64, f64, f64)> = (0..n)
         .map(|i| fit_ppm_complex_normal_inverse((0..nechos).map(|e| abs_m[e][i])))
         .collect();
+    let echo_index: Vec<f64> = (0..nechos).map(|e| e as f64).collect();
+    let (iter, relres) = fit_ppm_complex_gauss_newton(&m, &abs_m, &echo_index, &ai, &mut p0, &mut p1, params);
 
-    // Weighted Gauss-Newton, globally stopped as in the reference.
+    let noise: Vec<f64> = ai.iter().map(|&(_, _, ai22)| fit_ppm_complex_std(ai22)).collect();
+    // p1(p1>pi) = mod(p1+pi, 2*pi) - pi, likewise below -pi; then undo the conjugate
+    let field = p1.iter()
+        .map(|&p| -(if (-PI..=PI).contains(&p) { p } else { (p + PI).rem_euclid(TWO_PI) - PI }))
+        .collect();
+    let phase0 = p0.iter().map(|&p| -p).collect();
+    Ok(FitPpmComplexResult { field, noise, phase0, relres, echo_spacing, iterations: iter, odd_even_offset: None })
+}
+
+/// The weighted Gauss-Newton loop and relative residual that `Fit_ppm_complex.m` and
+/// `Fit_ppm_complex_TE.m` (loop at lines 90-108) share, with `t[e]` the echo index in the first and
+/// the echo time in the second. `m` holds the conjugated echoes, `abs_m` their magnitudes and
+/// `ai` each voxel's inverse normal matrix; `p0` and `p1` start at the initial guess and are
+/// updated in place. The stopping test (`‖Δp1‖ > reltol·‖p1₀‖`, at most `max_iter` iterations) is
+/// global, as in the reference. Returns the iteration count and the relative residual (NaN to 0).
+pub(super) fn fit_ppm_complex_gauss_newton(
+    m: &[Vec<num_complex::Complex64>],
+    abs_m: &[Vec<f64>],
+    t: &[f64],
+    ai: &[(f64, f64, f64)],
+    p0: &mut [f64],
+    p1: &mut [f64],
+    params: &FitPpmComplexParams,
+) -> (usize, Vec<f64>) {
+    use num_complex::Complex64;
+    let n = p0.len();
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let tol = norm(p1) * params.reltol;
+    let mut dp1 = p1.to_vec();
+    let mut dp0 = vec![0.0f64; n];
     let mut iter = 0;
     while norm(&dp1) > tol && iter < params.max_iter {
         iter += 1;
         for i in 0..n {
             let (mut pr1, mut pr2) = (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0));
-            for e in 0..nechos {
-                let t = e as f64;
+            for e in 0..t.len() {
+                let t = t[e];
                 let w = abs_m[e][i] * Complex64::new(0.0, p0[i] + p1[i] * t).exp();
                 let g = (Complex64::i() * w).conj();
                 let r = m[e][i] - w;
@@ -2064,13 +1991,11 @@ pub fn fit_ppm_complex(
             p0[i] += dp0[i];
         }
     }
-
-    let noise: Vec<f64> = ai.iter().map(|&(_, _, ai22)| fit_ppm_complex_std(ai22)).collect();
-    let relres: Vec<f64> = (0..n)
+    let relres = (0..n)
         .map(|i| {
             let (mut num, mut den) = (0.0f64, 0.0f64);
-            for e in 0..nechos {
-                let fit = abs_m[e][i] * Complex64::new(0.0, p0[i] + p1[i] * e as f64).exp();
+            for e in 0..t.len() {
+                let fit = abs_m[e][i] * Complex64::new(0.0, p0[i] + p1[i] * t[e]).exp();
                 num += (m[e][i] - fit).norm().powi(2);
                 den += abs_m[e][i].powi(2);
             }
@@ -2078,14 +2003,8 @@ pub fn fit_ppm_complex(
             if r.is_nan() { 0.0 } else { r }
         })
         .collect();
-    // p1(p1>pi) = mod(p1+pi, 2*pi) - pi, likewise below -pi; then undo the conjugate
-    let field = p1.iter()
-        .map(|&p| -(if (-PI..=PI).contains(&p) { p } else { (p + PI).rem_euclid(TWO_PI) - PI }))
-        .collect();
-    let phase0 = p0.iter().map(|&p| -p).collect();
-    Ok(FitPpmComplexResult { field, noise, phase0, relres, echo_spacing, iterations: iter, odd_even_offset: None })
+    (iter, relres)
 }
-
 
 /// The complex fit for a **bipolar** readout, a port of `Fit_ppm_complex_bipolar.m` (MEDI toolbox
 /// 2024.11.26, by Zhe Liu, 2018; identical in the release QSM-CI's MEDI reference uses): as
@@ -2270,7 +2189,7 @@ mod tests {
                 let (x, y, z) = (i % 24, (i / 24) % 20, i / 480);
                 let field = 300.0 * ((x * y) as f64).sqrt() + 50.0 * z as f64; // rad/s
                 let psi = if bipolar { ramp / 2.0 * x as f64 * if e % 2 == 0 { 1.0 } else { -1.0 } } else { 0.0 };
-                super::wrap_to_pi(0.7 + field * te + psi)
+                super::wrap_angle(0.7 + field * te + psi)
             }).collect()).collect()
         };
         let mag = vec![1.0; n];
@@ -2309,7 +2228,7 @@ mod tests {
             .map(|(e, _)| omegas.iter().map(|_| 2.0 - 0.2 * e as f64).collect())
             .collect();
         let phases = tes.iter()
-            .map(|&te| omegas.iter().map(|&w| wrap_to_pi(phi0 + w * te)).collect())
+            .map(|&te| omegas.iter().map(|&w| wrap_angle(phi0 + w * te)).collect())
             .collect();
         (mags, phases)
     }
@@ -2325,9 +2244,9 @@ mod tests {
         let r = fit_ppm_complex(&mr, &pr, &tes, &FitPpmComplexParams::default()).unwrap();
         assert!((r.echo_spacing - 0.005).abs() < 1e-15);
         for (i, &w) in omegas.iter().enumerate() {
-            let want = wrap_to_pi(w * 0.005);
+            let want = wrap_angle(w * 0.005);
             assert!((r.field[i] - want).abs() < 1e-9, "voxel {i}: {} vs {want}", r.field[i]);
-            assert!(wrap_to_pi(r.phase0[i] - (0.7 + w * tes[0])).abs() < 1e-9);
+            assert!(wrap_angle(r.phase0[i] - (0.7 + w * tes[0])).abs() < 1e-9);
             assert!(r.relres[i] < 1e-20);
         }
         // the same noise map as fit_ppm_complex_noise, to rounding (the two paths can differ in
@@ -2385,12 +2304,12 @@ mod tests {
     }
 
     #[test]
-    fn test_wrap_to_pi() {
-        assert!((wrap_to_pi(0.0) - 0.0).abs() < 1e-10);
-        assert!((wrap_to_pi(PI) - PI).abs() < 1e-10);
-        assert!((wrap_to_pi(-PI) - (-PI)).abs() < 1e-10);
-        assert!((wrap_to_pi(3.0 * PI) - PI).abs() < 1e-10);
-        assert!((wrap_to_pi(-3.0 * PI) - (-PI)).abs() < 1e-10);
+    fn test_wrap_angle() {
+        assert!((wrap_angle(0.0) - 0.0).abs() < 1e-10);
+        assert!((wrap_angle(PI) - PI).abs() < 1e-10);
+        assert!((wrap_angle(-PI) - (-PI)).abs() < 1e-10);
+        assert!((wrap_angle(3.0 * PI) - PI).abs() < 1e-10);
+        assert!((wrap_angle(-3.0 * PI) - (-PI)).abs() < 1e-10);
     }
 
     #[test]
@@ -2445,7 +2364,7 @@ mod tests {
                     for i in 0..nx {
                         let idx = idx3d(i, j, k, nx, ny);
                         let slope = slope_scale * i as f64;
-                        p[idx] = wrap_to_pi(phase_offset_val + slope * tes[e]);
+                        p[idx] = wrap_angle(phase_offset_val + slope * tes[e]);
                     }
                 }
             }
@@ -2925,7 +2844,7 @@ mod tests {
             &phases, &mags, &tes, sigma, [0, 1], UnwrapMethod::Romeo, &grid(nx, ny, nz),
         );
 
-        // Corrected phases should be in [-pi, pi] since wrap_to_pi is applied
+        // Corrected phases should be in [-pi, pi] since wrap_angle is applied
         for cp in &corrected {
             for &v in cp {
                 let (lo, hi) = (-PI - 1e-10, PI + 1e-10);
@@ -3033,23 +2952,23 @@ mod tests {
     }
 
     // =========================================================================
-    // wrap_to_pi edge cases
+    // wrap_angle edge cases
     // =========================================================================
 
     #[test]
-    fn test_wrap_to_pi_near_boundaries() {
+    fn test_wrap_angle_near_boundaries() {
         // Values just beyond PI and -PI
-        let v1 = wrap_to_pi(PI + 0.001);
+        let v1 = wrap_angle(PI + 0.001);
         assert!(v1 < PI && v1 > -PI, "should wrap back into range");
 
-        let v2 = wrap_to_pi(-PI - 0.001);
+        let v2 = wrap_angle(-PI - 0.001);
         assert!(v2 > -PI && v2 < PI, "should wrap back into range");
 
         // Large positive and negative values
-        let v3 = wrap_to_pi(100.0 * PI);
+        let v3 = wrap_angle(100.0 * PI);
         assert!((-PI..=PI).contains(&v3), "should be in [-pi, pi], got {}", v3);
 
-        let v4 = wrap_to_pi(-100.0 * PI);
+        let v4 = wrap_angle(-100.0 * PI);
         assert!((-PI..=PI).contains(&v4), "should be in [-pi, pi], got {}", v4);
     }
 
@@ -3221,7 +3140,7 @@ mod tests {
                     let i = x + y * nx + z * nx * ny;
                     let f = 2.0 + 1.5 * (x as f64 / nx as f64) - 1.0 * (z as f64 / nz as f64);
                     field[i] = f;
-                    p[i] = wrap_to_pi(2.0 * PI * f * te + po(x, y, z));
+                    p[i] = wrap_angle(2.0 * PI * f * te + po(x, y, z));
                     m[i] = 100.0 * (1.0 + 0.3 * (if c == 0 { x as f64 / nx as f64 } else { y as f64 / ny as f64 }));
                 }}}
                 cp.push(p);
@@ -3279,8 +3198,8 @@ mod tests {
             let i = x + y * nx + z * nx * ny;
             if res.mask[i] == 0 { continue; }
             for (e, &te) in tes.iter().enumerate() {
-                let expected = wrap_to_pi(2.0 * PI * field[i] * te);
-                let err = wrap_to_pi(res.phases[e][i] - expected).abs();
+                let expected = wrap_angle(2.0 * PI * field[i] * te);
+                let err = wrap_angle(res.phases[e][i] - expected).abs();
                 assert!(err < 0.05, "echo {} voxel ({},{},{}): got {:.4}, expected {:.4}", e, x, y, z, res.phases[e][i], expected);
             }
             checked += 1;
@@ -3315,16 +3234,16 @@ mod tests {
             }
         }
         for i in 0..n {
-            let d_in = wrap_to_pi(phases[0][1][i] - phases[0][0][i]);
-            let d_out = wrap_to_pi(res.phases[1][i] - res.phases[0][i]);
-            assert!(wrap_to_pi(d_out - d_in).abs() < 1e-9, "voxel {}: {} vs {}", i, d_out, d_in);
+            let d_in = wrap_angle(phases[0][1][i] - phases[0][0][i]);
+            let d_out = wrap_angle(res.phases[1][i] - res.phases[0][i]);
+            assert!(wrap_angle(d_out - d_in).abs() < 1e-9, "voxel {}: {} vs {}", i, d_out, d_in);
         }
         // and the offset itself is gone: interior phase == field evolution
         let mut checked = 0;
         for z in 3..nz - 3 { for y in 5..ny - 5 { for x in 5..nx - 5 {
             let i = x + y * nx + z * nx * ny;
             if res.mask[i] == 0 { continue; }
-            let err = wrap_to_pi(res.phases[0][i] - 2.0 * PI * field[i] * tes[0]).abs();
+            let err = wrap_angle(res.phases[0][i] - 2.0 * PI * field[i] * tes[0]).abs();
             assert!(err < 0.05, "voxel ({},{},{}): {}", x, y, z, err);
             checked += 1;
         }}}

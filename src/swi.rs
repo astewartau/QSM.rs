@@ -81,6 +81,8 @@
 
 use crate::error::InputError;
 use crate::unwrap::{laplacian_unwrap, unwrap_romeo_multi_echo, LaplacianSolver, RomeoParams};
+use crate::utils::bias_correction::mrt_sample;
+use crate::utils::ops::median;
 use crate::utils::{calculate_b0_weighted, gaussian_smooth_3d, get_sensitivity, robust_mask, B0WeightType};
 use crate::Grid;
 
@@ -831,42 +833,11 @@ pub fn average_echoes(data: &[f64], grid: &Grid) -> Vec<f64> {
 
 // ---- Helpers ----
 
-/// Median of `v` (reordered in place), or `None` if empty.
-fn median(v: &mut [f64]) -> Option<f64> {
-    if v.is_empty() {
-        return None;
-    }
-    v.sort_unstable_by(f64::total_cmp);
-    let mid = v.len() / 2;
-    Some(if v.len().is_multiple_of(2) { (v[mid - 1] + v[mid]) / 2.0 } else { v[mid] })
-}
-
-/// MriResearchTools' `sample`: up to 1e5 finite values taken as `√n` evenly spaced blocks of
-/// `√n` consecutive values, so a quantile of a large volume is cheap and deterministic.
-fn sample(data: &[f64]) -> Vec<f64> {
-    let n = data.len().min(100_000);
-    if n == 0 {
-        return Vec::new();
-    }
-    let len = (n as f64).sqrt().ceil() as usize;
-    let last_start = (data.len() - len) as f64;
-    let mut out = Vec::with_capacity(len * len);
-    for b in 0..len {
-        // Julia's `round(Int, range(0, N - len; length = len))`: ties to even.
-        let start = if len == 1 { 0.0 } else { last_start * b as f64 / (len - 1) as f64 };
-        let start = start.round_ties_even() as usize;
-        out.extend(data[start..start + len].iter().copied().filter(|v| v.is_finite()));
-    }
-    if out.is_empty() {
-        out = data.iter().copied().filter(|v| v.is_finite()).collect();
-    }
-    out
-}
-
-/// MriResearchTools' `estimatequantile`: quantiles `ps` of a block sample of `data`, with
-/// Julia's default (type 7, linear) interpolation. NaN if `data` holds no finite value.
+/// MriResearchTools' `estimatequantile`: quantiles `ps` of a block sample of `data`
+/// ([`mrt_sample`]), with Julia's default (type 7, linear) interpolation. NaN if `data` holds no
+/// finite value.
 fn estimate_quantiles(data: &[f64], ps: &[f64]) -> Vec<f64> {
-    let mut s = sample(data);
+    let mut s = mrt_sample(data);
     if s.is_empty() {
         return vec![f64::NAN; ps.len()];
     }

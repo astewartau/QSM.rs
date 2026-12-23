@@ -73,6 +73,8 @@ impl Default for HomogeneityParams {
 }
 
 use std::collections::VecDeque;
+use std::iter::Sum;
+use num_traits::Float;
 use crate::error::InputError;
 use crate::Grid;
 use crate::utils::morphology::fill_holes;
@@ -153,46 +155,45 @@ fn check_box_sizes(boxsizes: &mut [Vec<usize>], dims: &[usize]) {
     }
 }
 
-/// 1D box filter on a line (in-place), matching Julia's boxfilterline!
-///
-/// Uses running sum with edge handling.
-fn box_filter_line(line: &mut [f64], boxsize: usize) {
+/// 1D box filter on a line (in-place), matching Julia's `boxfilterline!` (MriResearchTools
+/// `src/smoothing.jl`, 771eadf): a running sum, with shrinking windows at both ends. It runs in
+/// the precision of `line`: f64, or f32 where MriResearchTools smooths in single precision.
+fn box_filter_line<T: Float + Sum>(line: &mut [T], boxsize: usize) {
     if boxsize < 3 || line.len() < boxsize {
         return;
     }
 
     let n = line.len();
     let r = boxsize / 2;
+    let count = |k: usize| T::from(k).unwrap();
 
     // Use a circular buffer approach
-    let mut queue: VecDeque<f64> = VecDeque::with_capacity(boxsize);
+    let mut queue: VecDeque<T> = VecDeque::with_capacity(boxsize);
 
     // Initialize with first r values
-    let mut lsum: f64 = line[..r].iter().sum();
-    for i in 0..r {
-        queue.push_back(line[i]);
-    }
+    let mut lsum: T = line[..r].iter().copied().sum();
+    queue.extend(line[..r].iter().copied());
 
     // Start with edge effect (growing window)
     for i in 0..=r {
-        lsum += line[i + r];
+        lsum = lsum + line[i + r];
         queue.push_back(line[i + r]);
-        line[i] = lsum / (r + i + 1) as f64;
+        line[i] = lsum / count(r + i + 1);
     }
 
     // Middle part (full window)
     for i in (r + 1)..(n - r) {
         let old = queue.pop_front().unwrap();
-        lsum += line[i + r] - old;
+        lsum = lsum + (line[i + r] - old);
         queue.push_back(line[i + r]);
-        line[i] = lsum / boxsize as f64;
+        line[i] = lsum / count(boxsize);
     }
 
     // End with edge effect (shrinking window)
     for i in (n - r)..n {
         let old = queue.pop_front().unwrap();
-        lsum -= old;
-        line[i] = lsum / (r + n - i) as f64;
+        lsum = lsum - old;
+        line[i] = lsum / count(r + n - i);
     }
 }
 
@@ -541,7 +542,7 @@ fn smooth_boxes_f32(image: &mut [f32], boxsizes: &[usize], grid: &Grid) {
                     for k in 0..len {
                         line[k] = image[base + k * stride];
                     }
-                    box_filter_line_f32(&mut line, bsize);
+                    box_filter_line(&mut line, bsize);
                     for k in 0..len {
                         image[base + k * stride] = line[k];
                     }
@@ -551,36 +552,10 @@ fn smooth_boxes_f32(image: &mut [f32], boxsizes: &[usize], grid: &Grid) {
     }
 }
 
-/// `boxfilterline!` (MriResearchTools `src/smoothing.jl`, 771eadf) in f32.
-fn box_filter_line_f32(line: &mut [f32], boxsize: usize) {
-    let n = line.len();
-    let r = boxsize / 2;
-    if n < boxsize {
-        return;
-    }
-    let mut q: VecDeque<f32> = VecDeque::with_capacity(boxsize);
-    let mut lsum: f32 = line[..r].iter().sum();
-    q.extend(line[..r].iter().copied());
-    for i in 0..=r {
-        lsum += line[i + r];
-        q.push_back(line[i + r]);
-        line[i] = lsum / (r + i + 1) as f32;
-    }
-    for i in (r + 1)..(n - r) {
-        lsum += line[i + r] - q.pop_front().unwrap();
-        q.push_back(line[i + r]);
-        line[i] = lsum / boxsize as f32;
-    }
-    for i in (n - r)..n {
-        lsum -= q.pop_front().unwrap();
-        line[i] = lsum / (r + n - i) as f32;
-    }
-}
-
 /// MriResearchTools' `sample(I; n=1e5)` (`src/utility.jl:23-33`, 771eadf): `len = ceil(√min(n,
 /// length))` blocks of `len` consecutive values, starting at `round.(Int, range(0, length − len;
 /// length = len))` (0-based here), keeping the finite ones; all finite values if none are.
-fn mrt_sample(x: &[f64]) -> Vec<f64> {
+pub(crate) fn mrt_sample(x: &[f64]) -> Vec<f64> {
     let total = x.len();
     if total == 0 {
         return Vec::new();

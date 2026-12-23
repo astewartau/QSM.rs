@@ -113,6 +113,7 @@
 
 use crate::grid::Grid;
 use crate::utils::union_find::UnionFind;
+use super::romeo::correct_global_offset;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -418,35 +419,6 @@ fn sort_edges(edges: &mut [Edge]) {
     edges.sort_unstable_by(|x, y| {
         key(x).partial_cmp(&key(y)).unwrap_or(std::cmp::Ordering::Equal)
     });
-}
-
-/// Subtract the median wrap count over the mask, so the result stays centred near
-/// the input range. Mirrors ROMEO's `correct_global_offset`.
-///
-/// Shared with [`unwrap_prelude`](super::unwrap_prelude), which has the same freedom
-/// in its output and resolves it the same way.
-pub(super) fn correct_global_offset(phase: &mut [f64], mask: &[u8]) {
-    let mut wraps: Vec<f64> = phase
-        .iter()
-        .enumerate()
-        .filter(|(i, v)| mask[*i] != 0 && v.is_finite())
-        .map(|(_, &v)| (v / TWO_PI).round())
-        .collect();
-
-    if wraps.is_empty() {
-        return;
-    }
-
-    wraps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = wraps[wraps.len() / 2];
-    if median.abs() > 0.1 {
-        let correction = TWO_PI * median;
-        for (i, v) in phase.iter_mut().enumerate() {
-            if mask[i] != 0 {
-                *v -= correction;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

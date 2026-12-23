@@ -72,6 +72,7 @@
 //! (10.2 % / 10.0 % here; 0.11 % / 1.08 % on a 164×205×205 case) are above, under the padding.
 
 use super::DR_SHIN_2021;
+use crate::utils::padding::{pad3d, unpad3d};
 use crate::utils::wavelet::{dwt_max_level, Periodization, WaveletPlan};
 use crate::error::{check_len, InputError};
 use crate::Grid;
@@ -275,37 +276,6 @@ fn pad_spec(dims: (usize, usize, usize), dec_len: usize) -> ((usize, usize, usiz
         }
         p *= 2;
     }
-}
-
-/// Zero-pad a column-major 3D array from `from` to `to` (extra voxels appended at
-/// the high end of each axis), matching `numpy.pad(a, [(0, p-d), ...])`.
-fn pad3d(a: &[f64], from: (usize, usize, usize), to: (usize, usize, usize)) -> Vec<f64> {
-    let (fx, fy, fz) = from;
-    let (tx, ty, tz) = to;
-    let mut out = vec![0.0_f64; tx * ty * tz];
-    for k in 0..fz {
-        for j in 0..fy {
-            let src = (k * fy + j) * fx;
-            let dst = (k * ty + j) * tx;
-            out[dst..dst + fx].copy_from_slice(&a[src..src + fx]);
-        }
-    }
-    out
-}
-
-/// Crop a column-major 3D array from `from` back to `to` (inverse of [`pad3d`]).
-fn unpad3d(a: &[f64], from: (usize, usize, usize), to: (usize, usize, usize)) -> Vec<f64> {
-    let (fx, fy, _fz) = from;
-    let (tx, ty, tz) = to;
-    let mut out = vec![0.0_f64; tx * ty * tz];
-    for k in 0..tz {
-        for j in 0..ty {
-            let src = (k * fy + j) * fx;
-            let dst = (k * ty + j) * tx;
-            out[dst..dst + tx].copy_from_slice(&a[src..src + tx]);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

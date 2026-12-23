@@ -232,6 +232,7 @@ use crate::fft::{Box3, Fft3dWorkspace, FftOpts};
 use crate::kernels::dipole::dipole_kernel;
 use crate::utils::padding::{pad3d, unpad3d};
 use crate::{EchoTime, Grid};
+use crate::utils::connected::{label, Connectivity};
 
 /// MEDI parameters (`MEDI_L1.m` / `parse_QSM_input.m` defaults)
 #[cfg_attr(feature = "introspection", derive(serde::Serialize))]
@@ -1135,9 +1136,11 @@ pub fn extract_csf(r2s: &[f64], mask: &[u8], grid: &Grid, r2s_threshold: f64, er
     let low: Vec<bool> = r2s.iter().map(|&r| r < r2s_threshold).collect();
 
     // ROIs_region_cen: the three largest 6-connected regions of (R2s < thresh) in the sphere
-    let raw1: Vec<bool> = (0..n).map(|p| low[p] && mask_cen[p]).collect();
-    let (lab1, sizes1) = label6(&raw1, grid.dims);
-    let mut order: Vec<usize> = (0..sizes1.len()).collect();
+    // (`bwconncomp(·, 6)`: components numbered in column-major order of their first voxel, as
+    // `label` numbers them; label 0 is the background)
+    let raw1: Vec<u8> = (0..n).map(|p| u8::from(low[p] && mask_cen[p])).collect();
+    let (lab1, sizes1) = label(&raw1, grid.dims, Connectivity::Face);
+    let mut order: Vec<usize> = (1..sizes1.len()).collect();
     order.sort_by(|&a, &b| sizes1[b].cmp(&sizes1[a])); // stable, as MATLAB's sort
     let mut central = vec![false; sizes1.len()];
     for &c in order.iter().take(3) {
@@ -1145,55 +1148,16 @@ pub fn extract_csf(r2s: &[f64], mask: &[u8], grid: &Grid, r2s_threshold: f64, er
     }
     // ROIs_region: 6-connected regions of (R2s < thresh) in the (eroded) mask; keep those that
     // overlap a central region
-    let raw2: Vec<bool> = (0..n).map(|p| low[p] && mask[p]).collect();
-    let (lab2, sizes2) = label6(&raw2, grid.dims);
+    let raw2: Vec<u8> = (0..n).map(|p| u8::from(low[p] && mask[p])).collect();
+    let (lab2, sizes2) = label(&raw2, grid.dims, Connectivity::Face);
     let mut keep = vec![false; sizes2.len()];
     for p in 0..n {
-        if let (Some(a), Some(b)) = (lab1[p], lab2[p]) {
-            if central[a] {
-                keep[b] = true;
-            }
+        if lab1[p] != 0 && lab2[p] != 0 && central[lab1[p] as usize] {
+            keep[lab2[p] as usize] = true;
         }
     }
     // Mask_ROI_CSF(Mask == 0) = 0
-    (0..n).map(|p| u8::from(mask[p] && lab2[p].is_some_and(|b| keep[b]))).collect()
-}
-
-/// 6-connected components (`bwconncomp(·, 6)`), numbered in the order of their first voxel in
-/// memory order (x fastest, as MATLAB's column-major order). Returns each voxel's component and
-/// the component sizes.
-fn label6(fg: &[bool], dims: (usize, usize, usize)) -> (Vec<Option<usize>>, Vec<usize>) {
-    let (nx, ny, nz) = dims;
-    let mut label = vec![None; fg.len()];
-    let mut sizes = Vec::new();
-    let mut stack = Vec::new();
-    for start in 0..fg.len() {
-        if !fg[start] || label[start].is_some() {
-            continue;
-        }
-        let c = sizes.len();
-        let mut size = 0;
-        label[start] = Some(c);
-        stack.push(start);
-        while let Some(p) = stack.pop() {
-            size += 1;
-            let (i, j, k) = (p % nx, (p / nx) % ny, p / (nx * ny));
-            let mut visit = |q: usize| {
-                if fg[q] && label[q].is_none() {
-                    label[q] = Some(c);
-                    stack.push(q);
-                }
-            };
-            if i > 0 { visit(p - 1); }
-            if i + 1 < nx { visit(p + 1); }
-            if j > 0 { visit(p - nx); }
-            if j + 1 < ny { visit(p + nx); }
-            if k > 0 { visit(p - nx * ny); }
-            if k + 1 < nz { visit(p + nx * ny); }
-        }
-        sizes.push(size);
-    }
-    (label, sizes)
+    (0..n).map(|p| u8::from(mask[p] && lab2[p] != 0 && keep[lab2[p] as usize])).collect()
 }
 
 #[cfg(test)]
