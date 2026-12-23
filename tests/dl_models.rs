@@ -847,3 +847,279 @@ fn test_dl_b0_aligned_ir2qsm() {
 fn test_dl_b0_aligned_modl_qsm() {
     b0_aligned_inversion("MoDL-QSM", qsm_core::pipeline::InversionAlgorithm::ModlQsm);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Measurement only (branch chore/measure-lpcnn-iqsm-plus-tilt, never merged): LPCNN and iQSM+,
+// which take the B0 direction, on the tilted phantom (a) on the scan's grid with the tilted B0
+// direction passed in, and (b) on a B0-aligned grid with B0 = (0, 0, 1), taken back to the scan
+// grid. (b) uses a copy of `qsm_core::utils::B0AlignedPlan` (same rotation, extent, cubic
+// interpolation and normalised maps), because the library's plan refuses tilts below
+// `B0_ALIGNED_MIN_TILT_DEG` (7.5°) and the 5° row needs one; at 10° and above the copy is checked
+// against the library's plan.
+
+/// A 3×3 matrix and a translation, `x ↦ m·x + t` (copy of `b0_aligned.rs`).
+#[derive(Clone, Copy)]
+struct MAffine {
+    m: [[f64; 3]; 3],
+    t: [f64; 3],
+}
+
+impl MAffine {
+    fn apply(&self, x: [f64; 3]) -> [f64; 3] {
+        let mut out = self.t;
+        for (r, o) in out.iter_mut().enumerate() {
+            *o += self.m[r][0] * x[0] + self.m[r][1] * x[1] + self.m[r][2] * x[2];
+        }
+        out
+    }
+}
+
+/// Copy of `B0AlignedPlan` (scan voxel sizes, no isotropic step) without the minimum tilt.
+struct MPlan {
+    scan_dims: (usize, usize, usize),
+    net: Grid,
+    to_scan: MAffine,
+    to_net: MAffine,
+}
+
+fn m_keys_cubic(x: f64) -> f64 {
+    const A: f64 = -0.5;
+    let x = x.abs();
+    if x < 1.0 {
+        ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
+    } else if x < 2.0 {
+        ((A * x - 5.0 * A) * x + 8.0 * A) * x - 4.0 * A
+    } else {
+        0.0
+    }
+}
+
+fn m_resample(data: &[f64], src: (usize, usize, usize), dst: (usize, usize, usize), map: &MAffine) -> Vec<f64> {
+    let (nx, ny, nz) = src;
+    let (dx, dy, dz) = dst;
+    let mut out = vec![0.0; dx * dy * dz];
+    const R: isize = 2;
+    let taps = |c: f64, n: usize| -> ([(usize, f64); 4], usize) {
+        let mut t = [(0usize, 0.0f64); 4];
+        let mut len = 0;
+        if c <= -(R as f64) || c >= (n as isize - 1 + R) as f64 {
+            return (t, 0);
+        }
+        let c0 = c.floor();
+        let f = c - c0;
+        let c0 = c0 as isize;
+        for o in (1 - R)..=R {
+            let idx = c0 + o;
+            if idx < 0 || idx >= n as isize {
+                continue;
+            }
+            t[len] = (idx as usize, m_keys_cubic(o as f64 - f));
+            len += 1;
+        }
+        (t, len)
+    };
+    for k in 0..dz {
+        for j in 0..dy {
+            for i in 0..dx {
+                let s = map.apply([i as f64, j as f64, k as f64]);
+                let (tx, lx) = taps(s[0], nx);
+                let (ty, ly) = taps(s[1], ny);
+                let (tz, lz) = taps(s[2], nz);
+                if lx == 0 || ly == 0 || lz == 0 {
+                    continue;
+                }
+                let mut acc = 0.0;
+                for &(cz, wz) in &tz[..lz] {
+                    for &(cy, wy) in &ty[..ly] {
+                        let row = nx * (cy + ny * cz);
+                        let mut a = 0.0;
+                        for &(cx, wx) in &tx[..lx] {
+                            a += wx * data[cx + row];
+                        }
+                        acc += wz * wy * a;
+                    }
+                }
+                out[i + dx * (j + dy * k)] = acc;
+            }
+        }
+    }
+    out
+}
+
+impl MPlan {
+    fn new(grid: &Grid, mask: &[u8], b0_dir: (f64, f64, f64)) -> Self {
+        let norm = (b0_dir.0 * b0_dir.0 + b0_dir.1 * b0_dir.1 + b0_dir.2 * b0_dir.2).sqrt();
+        let s = if b0_dir.2 < 0.0 { -1.0 / norm } else { 1.0 / norm };
+        let b = [b0_dir.0 * s, b0_dir.1 * s, b0_dir.2 * s];
+        // Rodrigues: I + [v]× + [v]×² / (1 + c), v = b × z, c = b · z.
+        let v_ = [b[1], -b[0], 0.0];
+        let c = b[2];
+        let kx = [[0.0, -v_[2], v_[1]], [v_[2], 0.0, -v_[0]], [-v_[1], v_[0], 0.0]];
+        let mut q = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let k2: f64 = (0..3).map(|l| kx[i][l] * kx[l][j]).sum();
+                q[i][j] = f64::from(u8::from(i == j)) + kx[i][j] + k2 / (1.0 + c);
+            }
+        }
+        let v = [grid.vsx(), grid.vsy(), grid.vsz()];
+        let w = v;
+        let (nx, ny, nz) = grid.dims;
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    if mask[i + nx * (j + ny * k)] == 0 {
+                        continue;
+                    }
+                    let x = [i as f64 * v[0], j as f64 * v[1], k as f64 * v[2]];
+                    for a in 0..3 {
+                        let y = q[a][0] * x[0] + q[a][1] * x[1] + q[a][2] * x[2];
+                        lo[a] = lo[a].min(y);
+                        hi[a] = hi[a].max(y);
+                    }
+                }
+            }
+        }
+        const MARGIN: usize = 2;
+        let mut dims = [0usize; 3];
+        let mut y0 = [0.0; 3];
+        for a in 0..3 {
+            dims[a] = ((hi[a] - lo[a]) / w[a]).ceil() as usize + 1 + 2 * MARGIN;
+            y0[a] = lo[a] - MARGIN as f64 * w[a];
+        }
+        let mut to_scan = MAffine { m: [[0.0; 3]; 3], t: [0.0; 3] };
+        let mut to_net = MAffine { m: [[0.0; 3]; 3], t: [0.0; 3] };
+        for r in 0..3 {
+            for c in 0..3 {
+                to_scan.m[r][c] = q[c][r] * w[c] / v[r];
+                to_net.m[r][c] = q[r][c] * v[c] / w[r];
+            }
+            to_scan.t[r] = (0..3).map(|c| q[c][r] * y0[c]).sum::<f64>() / v[r];
+            to_net.t[r] = -y0[r] / w[r];
+        }
+        MPlan {
+            scan_dims: grid.dims,
+            net: Grid::new(dims[0], dims[1], dims[2], w[0], w[1], w[2]),
+            to_scan,
+            to_net,
+        }
+    }
+    fn sample_scan(&self, d: &[f64]) -> Vec<f64> {
+        m_resample(d, self.scan_dims, self.net.dims, &self.to_scan)
+    }
+    fn sample_net(&self, d: &[f64]) -> Vec<f64> {
+        m_resample(d, self.net.dims, self.scan_dims, &self.to_net)
+    }
+    fn mask_to_net(&self, mask: &[u8]) -> Vec<u8> {
+        let m: Vec<f64> = mask.iter().map(|&v| if v != 0 { 1.0 } else { 0.0 }).collect();
+        self.sample_scan(&m).iter().map(|&v| u8::from(v > 0.5)).collect()
+    }
+    fn phase_to_net(&self, phase: &[f64], mask: &[u8]) -> Vec<f64> {
+        let (re, im): (Vec<f64>, Vec<f64>) =
+            phase.iter().zip(mask).map(|(&p, &m)| if m != 0 { (p.cos(), p.sin()) } else { (1.0, 0.0) }).unzip();
+        let (re, im) = (self.sample_scan(&re), self.sample_scan(&im));
+        re.iter().zip(&im).map(|(&r, &i)| if r == 0.0 && i == 0.0 { 0.0 } else { i.atan2(r) }).collect()
+    }
+    fn field_to_net(&self, field: &[f64], mask: &[u8]) -> Vec<f64> {
+        let (fm, m): (Vec<f64>, Vec<f64>) =
+            field.iter().zip(mask).map(|(&f, &m)| if m != 0 { (f, 1.0) } else { (0.0, 0.0) }).unzip();
+        let (fm, m) = (self.sample_scan(&fm), self.sample_scan(&m));
+        fm.iter().zip(&m).map(|(&f, &w)| if w > 0.5 { f / w } else { 0.0 }).collect()
+    }
+    fn to_scan(&self, values: &[f64], net_mask: &[u8], mask: &[u8]) -> Vec<f64> {
+        let (vm, m): (Vec<f64>, Vec<f64>) =
+            values.iter().zip(net_mask).map(|(&v, &m)| if m != 0 { (v, 1.0) } else { (0.0, 0.0) }).unzip();
+        let (vm, m) = (self.sample_net(&vm), self.sample_net(&m));
+        vm.iter().zip(&m).zip(mask).map(|((&v, &w), &k)| if k != 0 && w > 0.0 { v / w } else { 0.0 }).collect()
+    }
+}
+
+/// Which way the method is run in the B0-direction measurement.
+#[derive(Clone, Copy, PartialEq)]
+enum B0Way {
+    /// On the scan's grid, with the tilted B0 direction.
+    ScanGrid,
+    /// On a B0-aligned grid with B0 = (0, 0, 1), and back.
+    Aligned,
+}
+
+/// Run `net(phases, mags, mask, metadata)` both ways at each tilt and print NRMSE, correlation and
+/// XSIM against the tilted χ truth inside the tilted mask.
+fn b0_dir_check(name: &str, net: impl Fn(&[Vec<f64>], &[Vec<f64>], &[f64], &[u8], &qsm_core::pipeline::ScanMetadata) -> Vec<f64>) {
+    let data = TestData::load().expect("test data");
+    for deg in B0_TILTS_DEG {
+        let ph = Tilted::of(&data, deg);
+        let grid = ph.m.grid();
+        let score = |v: &[f64], way: &str| {
+            assert!(v.iter().all(|x| x.is_finite()), "{name} ({way}, {deg}°) produced non-finite values");
+            (
+                common::nrmse(v, &ph.chi, &ph.mask),
+                common::correlation(v, &ph.chi, &ph.mask),
+                common::xsim(v, &ph.chi, &ph.mask, ph.m.dims),
+            )
+        };
+        for way in [B0Way::ScanGrid, B0Way::Aligned] {
+            if way == B0Way::Aligned && deg == 0.0 {
+                continue; // the same run as on the scan's grid
+            }
+            let t = Instant::now();
+            let out = match way {
+                B0Way::ScanGrid => net(&ph.phases, &ph.mags, &ph.local, &ph.mask, &ph.m),
+                B0Way::Aligned => {
+                    let plan = MPlan::new(&grid, &ph.mask, ph.m.b0_direction);
+                    // At 10° and above, the library's plan must give the same field.
+                    if let Some(lib) = qsm_core::utils::B0AlignedPlan::new(
+                        &grid, &ph.mask, ph.m.b0_direction, None, qsm_core::utils::B0AlignedResampling::Rotate,
+                    ) {
+                        assert_eq!(lib.grid().dims, plan.net.dims, "plan copy: grid");
+                        let (a, b) = (lib.field_to_net(&ph.local, &ph.mask), plan.field_to_net(&ph.local, &ph.mask));
+                        let d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+                        println!("B0DIR: plan copy against the library's plan at {deg:.0}°: max |Δ field| {d:e}");
+                    }
+                    let net_mask = plan.mask_to_net(&ph.mask);
+                    let phases: Vec<Vec<f64>> = ph.phases.iter().map(|p| plan.phase_to_net(p, &ph.mask)).collect();
+                    let mags: Vec<Vec<f64>> = ph.mags.iter().map(|m| plan.field_to_net(m, &ph.mask)).collect();
+                    let local = plan.field_to_net(&ph.local, &ph.mask);
+                    let (gx, gy, gz) = plan.net.dims;
+                    let m = qsm_core::pipeline::ScanMetadata {
+                        dims: (gx, gy, gz),
+                        voxel_size: ph.m.voxel_size,
+                        b0_direction: (0.0, 0.0, 1.0),
+                        ..ph.m.clone()
+                    };
+                    let out = net(&phases, &mags, &local, &net_mask, &m);
+                    plan.to_scan(&out, &net_mask, &ph.mask)
+                }
+            };
+            let (e, c, x) = score(&out, if way == B0Way::ScanGrid { "scan" } else { "aligned" });
+            println!(
+                "B0DIR: {name} at {deg:.0}° {}: NRMSE {:.3} %, correlation {c:.3}, XSIM {x:.3} ({:.0} s)",
+                if way == B0Way::ScanGrid { "scan grid + B0 dir" } else { "B0-aligned grid" },
+                100.0 * e,
+                t.elapsed().as_secs_f64(),
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_vs_b0_dir_lpcnn() {
+    use qsm_core::pipeline::{run_dipole_inversion, InversionAlgorithm, InversionConfig};
+    b0_dir_check("LPCNN", |_, _, local, mask, m| {
+        let config = InversionConfig { algorithm: InversionAlgorithm::Lpcnn, ..Default::default() };
+        run_dipole_inversion(local, mask, m, &config, None, &mut |_, _| {}).expect("lpcnn")
+    });
+}
+
+#[test]
+#[ignore]
+fn test_dl_b0_aligned_vs_b0_dir_iqsm_plus() {
+    use qsm_core::pipeline::{run_iqsm_plus, QsmReference};
+    b0_dir_check("iQSM+", |phases, mags, _, mask, m| {
+        let p: Vec<&[f64]> = phases.iter().map(|v| v.as_slice()).collect();
+        let g: Vec<&[f64]> = mags.iter().map(|v| v.as_slice()).collect();
+        run_iqsm_plus(&p, &g, mask, m, QsmReference::None, None, Default::default()).expect("iqsm+")
+    });
+}
