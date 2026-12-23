@@ -16,8 +16,8 @@
 #
 # χ-sepnet and SUSEP-Net are given the box's local field (ppm), χ (ppm), R2′ (s⁻¹) and mask.
 # R2PRIMEnet's entry is given the five echoes' magnitudes and fits R2* itself, with a weighted
-# log-linear least-squares fit that QSM-CI's recon.py uses as a stand-in for ARLO (QSM.rs's
-# `r2primenet_from_magnitude` uses ARLO); tests/models_onnx/separation.rs repeats that fit to
+# log-linear least-squares fit that QSM-CI's recon.py uses as a stand-in for ARLO (the toolbox's
+# training data used ARLO); tests/models_onnx/separation.rs repeats that fit to
 # compare the network.
 #
 #   python3 tests/data/dl_separation_qsmci_small.py tests/data/dl_separation_qsmci_small.bin

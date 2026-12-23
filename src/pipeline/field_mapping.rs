@@ -84,6 +84,40 @@
 //! (`laplacian_keep_outside`, or `laplacian_unmasked` with the QSMART echo fit) needs it off:
 //! MCPC-3D-S defines the corrected phase only inside its mask, so that combination is refused.
 //!
+//! # Several acquisitions
+//!
+//! Some sequences reach a short echo spacing by running two acquisitions with shifted first
+//! echoes, exported as one scan and taken in order of echo time (QSMxT#631: 3.8, 10.4, 17.0,
+//! 23.6 ms and 7.1, 13.7, 20.3, 26.9 ms). Neighbouring echoes then come from different
+//! acquisitions, which need not share a phase offset `φ₀` or even the field. MCPC-3D-S estimates
+//! one offset from the first two echoes, which here come from different acquisitions, so it is
+//! right only when the two offsets are equal. With
+//! [`FieldMappingConfig::echo_groups`] the host says which echoes were acquired together, and
+//! MCPC-3D-S is applied to each acquisition as its own multi-echo scan: each acquisition's offset
+//! from its own first two echoes, removed from its own echoes only. The unwrapping and the echo
+//! combination then take all the echoes in order of echo time. One group (the default) is the
+//! single-acquisition path above, unchanged. An acquisition with a single echo has no offset to
+//! estimate and is refused, and so is bipolar correction with more than one acquisition: it
+//! takes odd and even echoes to have opposite readout polarity, which interleaved echoes need not.
+//! MEDI's complex fit (`B0EstimationMethod::ComplexFit`) still fits one offset for all echoes.
+//!
+//! Simulated 48³ volume at 3 T with those echo times, a smooth field up to about ±60 Hz (RMS
+//! 21.5 Hz in the mask), default field mapping; RMS error of the field in Hz inside the mask
+//! against the true field (with a field drift between the acquisitions, against the mean of
+//! theirs). "One acquisition": the echoes in time order with one group, as before; "file order":
+//! the first acquisition's echoes, then the second's, with one group; "per acquisition": with
+//! `echo_groups`:
+//!
+//! | second acquisition's offset minus the first's | one acquisition | file order | per acquisition | MEDI complex fit |
+//! |---|---|---|---|---|
+//! | 0 | 0.24 | 0.24 | 0.24 | 0.00 |
+//! | 0.1 rad | 1.64 | 0.34 | 0.24 | 0.25 |
+//! | 0.5 rad | 9.10 | 2.52 | 0.24 | 1.26 |
+//! | 1.0 rad | 18.41 | 5.26 | 0.24 | 2.67 |
+//! | ramp ±0.5 rad across the field of view | 3.33 | 1.00 | 0.24 | 0.45 |
+//! | 0, field 5 Hz higher in the second | 2.91 | 0.09 | 0.09 | 0.81 |
+//! | 0.5 rad, field 5 Hz higher in the second | 12.22 | 2.71 | 0.09 | 2.20 |
+//!
 //! # Laplacian field map and the brain's edge
 //!
 //! Without offset removal, the Laplacian field map differs from ROMEO's most at the brain's edge:
@@ -272,6 +306,15 @@ pub fn run_field_mapping(
     }
 
     let do_offset = n_echoes > 1 && config.phase_offset_removal;
+    if do_offset {
+        let acquisitions = config.acquisitions(n_echoes)?;
+        if acquisitions.len() > 1 && config.bipolar_correction {
+            return Err(PipelineError::InvalidConfig(format!(
+                "bipolar correction takes odd and even echoes to have opposite readout polarity, which \
+                 echoes of {} acquisitions taken in order of echo time need not: turn it off",
+                acquisitions.len())));
+        }
+    }
     // MCPC-3D-S defines the corrected phase only inside its own mask, so a field kept over the
     // whole volume (UK Biobank's `laplacian_keep_outside`, QSMART's unmasked echo fit) has nothing
     // to be computed from outside it. Those pipelines remove no phase offset after the coil
@@ -336,13 +379,18 @@ fn field_mapping_with_offset(
     // Step 1: Phase offset removal
     progress(1, 4);
     let grid = crate::Grid::new(nx, ny, nz, vsx, vsy, vsz);
+    let acquisitions = config.acquisitions(n_echoes)?;
     let crate::utils::PhaseOffsetRemoval { phases: mut corrected, offset: mut phase_offset, valid: offset_valid } =
-        crate::utils::phase_offset_removal(
-            phases, mag_slices, tes,
-            config.phase_offset_sigma_voxels((vsx, vsy, vsz)), [0, 1],
-            crate::unwrap::UnwrapMethod::Romeo,
-            &grid,
-        );
+        if acquisitions.len() == 1 {
+            crate::utils::phase_offset_removal(
+                phases, mag_slices, tes,
+                config.phase_offset_sigma_voxels((vsx, vsy, vsz)), [0, 1],
+                crate::unwrap::UnwrapMethod::Romeo,
+                &grid,
+            )
+        } else {
+            offsets_per_acquisition(phases, mag_slices, tes, &acquisitions, config.phase_offset_sigma_voxels((vsx, vsy, vsz)), &grid)
+        };
     let valid_mask: Vec<u8> = mask.iter().zip(&offset_valid).map(|(&m, &v)| u8::from(m != 0 && v != 0)).collect();
 
     // Step 2: Bipolar correction (optional, >= 3 echoes), inside MCPC-3D-S's own mask
@@ -469,6 +517,35 @@ fn field_mapping_with_offset(
         field_noise_ppm: None,
         complex_fit: None,
     })
+}
+
+/// MCPC-3D-S on each acquisition's echoes as its own multi-echo scan (*Several acquisitions* in
+/// the module docs): each acquisition's offset from its own first two echoes, removed from its own
+/// echoes. The phase is defined where every acquisition's offset is; the offset returned is the
+/// first acquisition's (the one with the earliest echo).
+fn offsets_per_acquisition(
+    phases: &[&[f64]], mags: &[&[f64]], tes: &[f64], acquisitions: &[Vec<usize>], sigma: [f64; 3], grid: &crate::Grid,
+) -> crate::utils::PhaseOffsetRemoval {
+    let mut corrected: Vec<Vec<f64>> = vec![Vec::new(); phases.len()];
+    let mut offset: Option<Vec<f64>> = None;
+    let mut valid = vec![1u8; phases[0].len()];
+    for echoes in acquisitions {
+        let group_phases: Vec<&[f64]> = echoes.iter().map(|&e| phases[e]).collect();
+        let group_mags: Vec<&[f64]> = echoes.iter().map(|&e| mags[e]).collect();
+        let tes: Vec<f64> = echoes.iter().map(|&e| tes[e]).collect();
+        let r = crate::utils::phase_offset_removal(
+            &group_phases, &group_mags, &tes, sigma, [0, 1], crate::unwrap::UnwrapMethod::Romeo, grid);
+        for (&e, p) in echoes.iter().zip(r.phases) {
+            corrected[e] = p;
+        }
+        valid.iter_mut().zip(&r.valid).for_each(|(v, &ok)| *v &= ok);
+        offset.get_or_insert(r.offset);
+    }
+    // As with one acquisition, no echo has a phase where the offset is undefined.
+    for p in corrected.iter_mut() {
+        p.iter_mut().zip(&valid).filter(|(_, &ok)| ok == 0).for_each(|(v, _)| *v = f64::NAN);
+    }
+    crate::utils::PhaseOffsetRemoval { phases: corrected, offset: offset.unwrap_or_default(), valid }
 }
 
 /// Path B: Multi-echo without phase offset removal (per-echo unwrap + B0 estimation).
@@ -1055,6 +1132,71 @@ mod tests {
             slice_geometry: None,
             affine: None,
         }
+    }
+
+    /// Two interleaved acquisitions (QSMxT#631's echo times) whose phase offsets differ by 0.5
+    /// rad, echoes in order of echo time: with `echo_groups` each acquisition's offset is removed
+    /// and the field comes back; as one acquisition, MCPC-3D-S takes one offset from echoes of
+    /// both and the field is several hertz off.
+    #[test]
+    fn each_acquisitions_phase_offset_is_removed_from_its_own_echoes() {
+        let n = 24usize;
+        let nv = n * n * n;
+        let c = (n as f64 - 1.0) / 2.0;
+        let tes = [3.8e-3, 7.1e-3, 10.4e-3, 13.7e-3, 17.0e-3, 20.3e-3, 23.6e-3, 26.9e-3];
+        // Acquisition 0 has the echoes at 3.8, 10.4, 17.0 and 23.6 ms (indices 0, 2, 4, 6).
+        let second = |e: usize| e % 2 == 1;
+        let (mut mask, mut field_hz, mut offset, mut mag) = (vec![0u8; nv], vec![0.0; nv], vec![0.0; nv], vec![0.0; nv]);
+        for k in 0..n { for j in 0..n { for i in 0..n {
+            let (x, y, z) = ((i as f64 - c) / c, (j as f64 - c) / c, (k as f64 - c) / c);
+            let r = (x * x + y * y + z * z).sqrt();
+            let v = i + j * n + k * n * n;
+            mask[v] = u8::from(r < 0.8);
+            field_hz[v] = 40.0 * x + 25.0 * (PI * y).sin();
+            offset[v] = 1.2 + 0.8 * x - 0.5 * y;
+            mag[v] = if r < 0.9 { 1.0 - 0.3 * r } else { 0.05 };
+        }}}
+        let wrap = |x: f64| (x + PI).rem_euclid(2.0 * PI) - PI;
+        let phases: Vec<Vec<f64>> = tes.iter().enumerate().map(|(e, &te)| (0..nv).map(|v| {
+            wrap(2.0 * PI * field_hz[v] * te + offset[v] + if second(e) { 0.5 } else { 0.0 })
+        }).collect()).collect();
+        let mags: Vec<Vec<f64>> = tes.iter().map(|&te| mag.iter().map(|m| m * (-te / 0.04f64).exp()).collect()).collect();
+        let (pr, mr): (Vec<&[f64]>, Vec<&[f64]>) = (phases.iter().map(|p| p.as_slice()).collect(), mags.iter().map(|m| m.as_slice()).collect());
+        let meta = ScanMetadata { dims: (n, n, n), echo_times: tes.to_vec(), ..make_test_metadata(1) };
+        let rms_error = |config: &FieldMappingConfig| {
+            let r = run_field_mapping(&pr, Some(&mr), &mask, &meta, config, &mut |_, _| {}).unwrap();
+            let hz = crate::constants::GAMMA_BAR_MHZ_PER_T * meta.field_strength;
+            let errs: Vec<f64> = (0..nv).filter(|&v| r.valid_mask[v] != 0)
+                .map(|v| (r.b0_field_ppm[v] * hz - field_hz[v]).powi(2)).collect();
+            (errs.iter().sum::<f64>() / errs.len() as f64).sqrt()
+        };
+        let one = FieldMappingConfig::default();
+        let groups = FieldMappingConfig { echo_groups: vec![vec![0, 2, 4, 6], vec![1, 3, 5, 7]], ..one.clone() };
+        let (with, without) = (rms_error(&groups), rms_error(&one));
+        assert!(with < 0.5, "per acquisition: {with} Hz");
+        assert!(without > 5.0, "one offset for both: {without} Hz");
+    }
+
+    /// `echo_groups` must list every echo once, an acquisition needs two echoes for its offset,
+    /// and bipolar correction is refused with more than one acquisition.
+    #[test]
+    fn echo_groups_are_checked() {
+        let with = |groups: Vec<Vec<usize>>| FieldMappingConfig { echo_groups: groups, ..Default::default() };
+        assert_eq!(with(vec![]).acquisitions(3).unwrap(), vec![vec![0, 1, 2]]);
+        assert_eq!(with(vec![vec![3, 1], vec![2, 0]]).acquisitions(4).unwrap(), vec![vec![0, 2], vec![1, 3]]);
+        assert!(matches!(with(vec![vec![0, 1], vec![1, 2]]).acquisitions(3), Err(PipelineError::InvalidInput(_))));
+        let single = with(vec![vec![0, 2], vec![1]]).acquisitions(3);
+        assert!(matches!(&single, Err(PipelineError::InvalidInput(m)) if m.contains("[1]") && m.contains("single echo")), "{single:?}");
+
+        let meta = make_test_metadata(4);
+        let p = vec![vec![0.1; 512]; 4];
+        let pr: Vec<&[f64]> = p.iter().map(|x| x.as_slice()).collect();
+        let mask = vec![1u8; 512];
+        let bipolar = FieldMappingConfig { bipolar_correction: true, ..with(vec![vec![0, 2], vec![1, 3]]) };
+        let r = run_field_mapping(&pr, None, &mask, &meta, &bipolar, &mut |_, _| {});
+        assert!(matches!(&r, Err(PipelineError::InvalidConfig(m)) if m.contains("bipolar")), "{:?}", r.err());
+        let r = run_field_mapping(&pr, None, &mask, &meta, &with(vec![vec![0, 1, 2], vec![3]]), &mut |_, _| {});
+        assert!(matches!(r, Err(PipelineError::InvalidInput(_))));
     }
 
     /// PRELUDE in the field-mapping stage: each echo unwrapped spatially, whole turns aligned

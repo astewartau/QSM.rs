@@ -116,8 +116,8 @@ mod tests {
         let hc = HcChisepParams::default();
 
         for (name, dr) in [
-            ("wavesep.dr_pos", wave.dr_pos),
-            ("wavesep.dr_neg", wave.dr_neg),
+            ("wavesep.dr_pos_3t", wave.dr_pos_3t),
+            ("wavesep.dr_neg_3t", wave.dr_neg_3t),
             ("hc_chisep.dr_pos_3t", hc.dr_pos_3t),
         ] {
             assert_eq!(

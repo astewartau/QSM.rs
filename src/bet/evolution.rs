@@ -30,6 +30,11 @@
 //!   - `t2`/`t98` are newimage's `robustmin`/`robustmax` (`find_thresholds`, a histogram method),
 //!     and `tm` is the `⌊n/2⌋`-th smallest value;
 //!   - `-f`, `-w` and `-g` are rounded to single precision, as bet2 reads them;
+//!   - a pass is rerun, from the starting sphere with stronger smoothing, while bet2's
+//!     `Mesh::self_intersection` score is over 4000, up to 10 reruns (`bet2.cpp:793-849`). The
+//!     score is bet2's own ([`super::mesh::self_intersection_heuristic`]): every ordered pair of
+//!     non-adjacent vertices closer than the mean neighbour distance, 6.6 M checks per pass on
+//!     the default mesh (about 11 ms natively);
 //!   - the mask is `make_mask_from_mesh`: the triangles drawn as bet2's `draw_mesh` draws them,
 //!     then a 6-connected spread from the mesh's mean point, with no hole filling;
 //!   - the image is rounded to single precision first: bet2 holds it as `volume<float>`, whether
@@ -50,6 +55,14 @@
 //!     port with [`BetOrientation::AsStored`] give **identical** masks (0 of 1.55 M voxels
 //!     differ). With the FSL flip they differ in 3,680; with the flip and without the
 //!     single-precision rounding (this port before both), in 8,312 (Dice 0.9973).
+//!   - **A head whose first surface folds** (`tests/bet_bet2_parity.rs`,
+//!     `bet_reruns_a_folded_surface_as_bet2_does`; measured 2026-12-23): bet2 scores the first
+//!     pass 6148 (`-f 0.5`) and 13263 (`-f 0.2`) and reruns once; QSM.rs scores it 6249 and
+//!     14202 and reruns once too. Dice against bet2's masks is 0.9975 and 0.9908 (0.9845 and
+//!     0.9640 when the first pass is kept). The rerun is sensitive to rounding on this head:
+//!     two builds of bet2 (QSM-CI's image and a native build) agree to Dice 1.0000 and 0.9996,
+//!     and the order in which QSM.rs sums a vertex's neighbours moves the `-f 0.2` mask by
+//!     about 260 voxels.
 //!   - **Undefined behaviour in bet2:** a sample index outside the whole volume buffer is read
 //!     as 0 here.
 //! - **In QSM pipelines.** MEDI runs BET on `iMag = sqrt(sum(abs(iField).^2,4))`, the RSS over
@@ -60,7 +73,7 @@
 
 use crate::Grid;
 use super::icosphere::bet2_icosa;
-use super::mesh::{bet2_vertex_normals, build_neighbor_matrix, self_intersection_heuristic};
+use super::mesh::{bet2_vertex_normals, build_neighbor_matrix, mean_neighbour_distance, self_intersection_heuristic};
 
 /// Brain parameters struct (like FSL's bet_parameters)
 struct BetParameters {
@@ -440,18 +453,6 @@ fn evolution_pass(
     // bet2: l, the mean over vertices of the mean distance to their neighbours, recomputed at
     // the start of iterations 0, 50, 100, 200, ...
     let mut l = 0.0;
-    let mean_neighbour_distance = |vs: &[[f64; 3]]| -> f64 {
-        let mut total = 0.0;
-        for i in 0..vs.len() {
-            let mut li = 0.0;
-            for j in 0..neighbor_counts[i] {
-                let q = vs[neighbor_matrix[i][j]];
-                li += ((q[0] - vs[i][0]).powi(2) + (q[1] - vs[i][1]).powi(2) + (q[2] - vs[i][2]).powi(2)).sqrt();
-            }
-            total += li / neighbor_counts[i] as f64;
-        }
-        total / vs.len() as f64
-    };
 
     // Smoothing increase factor for recovery passes (FSL: 10^(pass+1))
     let base_increase = if pass > 0 { 10.0_f64.powi((pass + 1) as i32) } else { 1.0 };
@@ -479,7 +480,7 @@ fn evolution_pass(
         };
 
         if iteration == 50 || iteration % 100 == 0 {
-            l = mean_neighbour_distance(vertices);
+            l = mean_neighbour_distance(vertices, neighbor_matrix, neighbor_counts);
         }
         // Compute vertex normals
         let normals = bet2_vertex_normals(vertices, faces);
@@ -755,8 +756,8 @@ where
     let subdivisions = params.subdivisions;
     let (nx, ny, nz) = grid.dims;
     // Every physical distance in BET reaches the algorithm through `voxel_size` — the brain
-    // estimate, the surface evolution, the self-intersection heuristic and the rasteriser all
-    // take it from here — so scaling it here is the whole of `voxel_scale`. A non-positive
+    // estimate, the surface evolution (and so the self-intersection score, on its mm vertices)
+    // and the rasteriser all take it from here — so scaling it here is the whole of `voxel_scale`. A non-positive
     // scale would invert or collapse the geometry; treat it as "unscaled".
     let scale = if params.voxel_scale > 0.0 { params.voxel_scale } else { 1.0 };
     let voxel_size = [grid.vsx() * scale, grid.vsy() * scale, grid.vsz() * scale];
@@ -807,7 +808,7 @@ where
         );
 
         // Check for self-intersection
-        let si_score = self_intersection_heuristic(&vertices, &initial_vertices, &faces, &voxel_size);
+        let si_score = self_intersection_heuristic(&vertices, &initial_vertices, &neighbor_matrix, &neighbor_counts);
         let has_self_intersection = si_score > SELF_INTERSECTION_THRESHOLD;
 
         if has_self_intersection {
