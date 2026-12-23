@@ -46,9 +46,19 @@
 //! - **R2':** one R2' map per orientation (`R2p_fn_list`, `data/yml/template_qsm.yml:5-8`). The
 //!   R2' gradient is averaged over them (`wavesep/utils/solver_wavesep_qsm.py:202-204`).
 //! - **D_r:** read per dataset from `params.json` (`Dr_pos`, `Dr_neg`;
-//!   `wavesep/utils/run_wavesep_qsm.py:18`). The repo ships no value, and `Dr_pos ≠ Dr_neg` has
-//!   been supported only since the 2025-04-23 update (README), with a warning. The QSM.rs default
-//!   [`DR_SHIN_2021`] is not taken from WaveSep (open question).
+//!   `wavesep/utils/run_wavesep_qsm.py:18`). The authors ship no value, and `Dr_pos ≠ Dr_neg`
+//!   has been supported only since the 2025-04-23 update (README), with a warning. The paper's
+//!   data are 3 T only. The QSM.rs default is therefore not WaveSep's: see the next point.
+//!
+//! # Relaxivity and field strength
+//!
+//! [`WaveSepParams::dr_pos_3t`] and [`WaveSepParams::dr_neg_3t`] are the relaxivities at 3 T,
+//! default [`DR_SHIN_2021`] (137 Hz/ppm), and [`wavesep`] uses them scaled by `b0 / 3`. This is
+//! the convention of [`hc_chisep`](super::hc_chisep) and [`r2star_qsm`](super::r2star_qsm), so
+//! WaveSep reads the same R2' as the same total source as the other analytic methods at every
+//! field strength: static-dephasing R2' is proportional to B0, and the χ-separation toolbox
+//! scales its D_r the same way (`137·B0/2.9`, [`chi_sep_medi`](super::chi_sep_medi)). At
+//! `b0 = 3` the relaxivity is exactly the 3 T value, so 3 T output is unchanged.
 //! - **Defaults:** `alpha = 0.2`, `wavelet = db4`, `level = None` (maximum), `Lambda = 0.02`
 //!   (`wavesep/qsm_sep.py:14-18`), `maxit = 100` (`run_wavesep_qsm.py:32`). These match
 //!   [`WaveSepParams`].
@@ -81,10 +91,15 @@ use crate::Grid;
 #[cfg_attr(feature = "introspection", derive(serde::Serialize))]
 #[derive(Clone, Debug)]
 pub struct WaveSepParams {
-    /// Paramagnetic static-dephasing relaxivity Dr+ in Hz/ppm. Defaults to [`DR_SHIN_2021`].
-    pub dr_pos: f64,
-    /// Diamagnetic static-dephasing relaxivity Dr− in Hz/ppm (WaveSep assumes = Dr+).
-    pub dr_neg: f64,
+    /// Main field strength in tesla; the relaxivities are scaled by `b0 / 3`. Default 3.0 (the
+    /// paper's data); the pipeline sets the scan's field strength.
+    pub b0: f64,
+    /// Paramagnetic static-dephasing relaxivity Dr+ at 3 T, in Hz/ppm. Default [`DR_SHIN_2021`]
+    /// (WaveSep ships no value; see the module docs).
+    pub dr_pos_3t: f64,
+    /// Diamagnetic static-dephasing relaxivity Dr− at 3 T, in Hz/ppm. Default [`DR_SHIN_2021`]
+    /// (WaveSep assumes Dr− = Dr+).
+    pub dr_neg_3t: f64,
     /// Proximal-gradient step / data-consistency weight (repo default 0.2).
     pub alpha: f64,
     /// Wavelet-domain L1 (soft-thresholding) sparsity weight (repo default 0.02).
@@ -108,8 +123,9 @@ impl WaveSepParams {
 impl Default for WaveSepParams {
     fn default() -> Self {
         Self {
-            dr_pos: DR_SHIN_2021,
-            dr_neg: DR_SHIN_2021,
+            b0: 3.0,
+            dr_pos_3t: DR_SHIN_2021,
+            dr_neg_3t: DR_SHIN_2021,
             alpha: 0.2,
             lambda: 0.02,
             wavelet_order: 4,
@@ -175,7 +191,8 @@ pub fn wavesep(
 
     let plan = WaveletPlan::new(params.wavelet_order, pdims, level, Periodization::PyWavelets);
     let th = params.alpha * params.lambda;
-    let dr_ratio = params.dr_neg / params.dr_pos;
+    let dr_pos = params.dr_pos_3t * params.b0 / 3.0;
+    let dr_ratio = params.dr_neg_3t / params.dr_pos_3t;
 
     // ISTA state: xp (χ+) and xn (χ−); `prev` holds the last projected iterate
     // so the early stop matches WaveSep's ‖x − x_old‖ / ‖x‖.
@@ -190,7 +207,7 @@ pub fn wavesep(
         // R2' fidelity: r = χ+ − (Dr−/Dr+)·χ− − R2'/Dr+ ; grads [r, −(Dr−/Dr+)·r].
         for i in 0..pn {
             let gq = xp[i] + xn[i] - qsm_p[i];
-            let r = xp[i] - dr_ratio * xn[i] - r2p_p[i] / params.dr_pos;
+            let r = xp[i] - dr_ratio * xn[i] - r2p_p[i] / dr_pos;
             xp[i] -= params.alpha * (gq + r);
             xn[i] -= params.alpha * (gq - dr_ratio * r);
         }
@@ -340,8 +357,9 @@ mod tests {
         let r2p: Vec<f64> = (0..n).map(|i| dr * (chi_pos[i] - chi_neg[i])).collect();
 
         let params = WaveSepParams {
-            dr_pos: dr,
-            dr_neg: dr,
+            b0: 3.0,
+            dr_pos_3t: dr,
+            dr_neg_3t: dr,
             alpha: 0.2,
             lambda: 0.002, // light regularisation for a clean phantom
             wavelet_order: 4,
@@ -380,6 +398,27 @@ mod tests {
                 assert!((total[i] - (para[i] + neg[i])).abs() < 1e-9, "χ_total = χ+ + χ−");
             }
         }
+    }
+
+    /// The relaxivities are 3 T values: at 7 T WaveSep gives what it gives at 3 T with them
+    /// multiplied by 7/3.
+    #[test]
+    fn relaxivity_scales_with_field_strength() {
+        let g = Grid::new(16, 16, 16, 1.0, 1.0, 1.0);
+        let n = 16 * 16 * 16;
+        let chi: Vec<f64> = (0..n).map(|i| 0.05 * ((i % 7) as f64 - 3.0)).collect();
+        let r2p: Vec<f64> = (0..n).map(|i| 5.0 + (i % 5) as f64).collect();
+        let mask = vec![1u8; n];
+        let run = |params: WaveSepParams| wavesep(&chi, &r2p, &mask, &g, &params, |_, _| {}).unwrap();
+        let at_7t = run(WaveSepParams { b0: 7.0, ..Default::default() });
+        let scaled = DR_SHIN_2021 * 7.0 / 3.0;
+        let at_3t = run(WaveSepParams { dr_pos_3t: scaled, dr_neg_3t: scaled, ..Default::default() });
+        let unscaled = run(WaveSepParams::default());
+        for (a, b) in [(&at_7t.0, &at_3t.0), (&at_7t.1, &at_3t.1)] {
+            let d = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+            assert!(d < 1e-12, "7 T and scaled 3 T differ by {d}");
+        }
+        assert!(at_7t.0.iter().zip(&unscaled.0).any(|(x, y)| (x - y).abs() > 1e-6));
     }
 
     /// #199: an unsupported wavelet order panicked in the filter lookup; it is an error now.
