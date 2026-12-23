@@ -54,7 +54,8 @@
 //! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `iqsm.mask-bet`.
 
 use crate::grid::Grid;
-use crate::inversion::iqsm::{combine_echoes, sphere_erode, tiled_echo, IqsmEchoWeighting, Net};
+use crate::inversion::iqsm::{combine_echoes, tiled_echo, IqsmEchoWeighting, Net};
+use crate::utils::morphology::erode_ball;
 use crate::inversion::tiled::{tile_cost_of, tile_patch_size, TileConfig};
 use crate::models::onnx::{OnnxModel, OnnxError, Tensor};
 
@@ -151,7 +152,7 @@ fn iqsm_plus_with(
     let idx = |x: usize, y: usize, z: usize| x + nx * (y + ny * z);
 
     let eroded = if eroded_rad > 0 {
-        sphere_erode(mask, grid, eroded_rad)
+        erode_ball(mask, grid.dims.0, grid.dims.1, grid.dims.2, eroded_rad)
     } else {
         mask.to_vec()
     };

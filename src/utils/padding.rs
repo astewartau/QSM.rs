@@ -22,7 +22,10 @@ pub fn next_fast_fft_size(size: usize) -> usize {
 }
 
 /// Next size `>= n` whose only prime factors are 2, 3, 5 and 7: QSM.jl's `nextfastfft`
-/// (`nextprod((2, 3, 5, 7), n)`, `src/utils/utils.jl:15-17`, fde4b92).
+/// (`nextprod((2, 3, 5, 7), n)`, `src/utils/utils.jl:15-17`, fde4b92). These are the radices
+/// `rustfft` has dedicated butterflies for: a size with a larger prime factor falls back to
+/// Bluestein's algorithm and costs several times more for the same data, so
+/// [`crate::crop`] grows its boxes to these sizes too.
 pub fn qsmjl_next_fast_fft(n: usize) -> usize {
     let mut s = n.max(1);
     loop {

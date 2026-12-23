@@ -40,3 +40,24 @@ pub fn relative_change(x: &[f64], x_prev: &[f64]) -> f64 {
     }
     norm_diff_sq.sqrt() / (norm_x_sq.sqrt() + 1e-20)
 }
+
+/// Median of `v`, which is reordered; `None` if empty. As MATLAB's and numpy's `median`, the
+/// mean of the two middle values for an even count. NaNs sort last (`f64::total_cmp`).
+///
+/// The mean matters where this is taken over a handful of per-echo numbers (the robust
+/// multi-echo fit): with four echoes and one of them corrupted, the upper middle value is the
+/// largest clean one, the most forgiving reference to compare the corrupted one against.
+/// Linear-time selection rather than a sort, so a median per voxel or over a volume stays cheap.
+pub(crate) fn median(v: &mut [f64]) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    let n = v.len();
+    let (lower, m, _) = v.select_nth_unstable_by(n / 2, f64::total_cmp);
+    let upper = *m;
+    if n % 2 == 1 {
+        return Some(upper);
+    }
+    let lo = lower.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    Some(0.5 * (lo + upper))
+}

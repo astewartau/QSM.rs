@@ -158,20 +158,8 @@ use std::f64::consts::PI;
 use num_complex::Complex64;
 #[cfg(test)]
 use crate::fft::{fft3d, ifft3d};
-use crate::fft::{fftfreq, Fft3dWorkspace};
+use crate::fft::{fftfreq, wrap_angle, Fft3dWorkspace};
 use crate::Grid;
-
-/// Wrap angle to [-π, π]
-#[inline]
-pub(crate) fn wrap(x: f64) -> f64 {
-    let mut y = x % (2.0 * PI);
-    if y > PI {
-        y -= 2.0 * PI;
-    } else if y < -PI {
-        y += 2.0 * PI;
-    }
-    y
-}
 
 /// Compute wrapped Laplacian of phase with periodic boundary conditions
 ///
@@ -182,7 +170,7 @@ pub(crate) fn wrapped_laplacian_periodic(
     nx: usize, ny: usize, nz: usize,
     vsx: f64, vsy: f64, vsz: f64,
 ) -> Vec<f64> {
-    periodic_laplacian_of_differences(phase, nx, ny, nz, vsx, vsy, vsz, wrap)
+    periodic_laplacian_of_differences(phase, nx, ny, nz, vsx, vsy, vsz, wrap_angle)
 }
 
 /// Second-order central Laplacian with periodic boundaries, where each neighbour difference
@@ -309,9 +297,9 @@ pub(crate) fn wrapped_laplacian_neumann(
                 let ip1 = if i + 1 >= nx { i } else { i + 1 };
                 let idx = i + j * nx + k * nx * ny;
                 let u = phase[idx];
-                let lap_x = (wrap(phase[ip1 + j * nx + k * nx * ny] - u) - wrap(u - phase[im1 + j * nx + k * nx * ny])) * dx2;
-                let lap_y = (wrap(phase[i + jp1 * nx + k * nx * ny] - u) - wrap(u - phase[i + jm1 * nx + k * nx * ny])) * dy2;
-                let lap_z = (wrap(phase[i + j * nx + kp1 * nx * ny] - u) - wrap(u - phase[i + j * nx + km1 * nx * ny])) * dz2;
+                let lap_x = (wrap_angle(phase[ip1 + j * nx + k * nx * ny] - u) - wrap_angle(u - phase[im1 + j * nx + k * nx * ny])) * dx2;
+                let lap_y = (wrap_angle(phase[i + jp1 * nx + k * nx * ny] - u) - wrap_angle(u - phase[i + jm1 * nx + k * nx * ny])) * dy2;
+                let lap_z = (wrap_angle(phase[i + j * nx + kp1 * nx * ny] - u) - wrap_angle(u - phase[i + j * nx + km1 * nx * ny])) * dz2;
                 d2u[idx] = lap_x + lap_y + lap_z;
             }
         }
@@ -799,12 +787,12 @@ mod tests {
 
     #[test]
     fn test_wrap() {
-        assert!((wrap(0.0) - 0.0).abs() < 1e-10);
-        assert!((wrap(PI) - PI).abs() < 1e-10);
-        assert!((wrap(-PI) - (-PI)).abs() < 1e-10);
-        assert!((wrap(2.0 * PI) - 0.0).abs() < 1e-10);
-        assert!((wrap(3.0 * PI) - PI).abs() < 1e-10);
-        assert!((wrap(-3.0 * PI) - (-PI)).abs() < 1e-10);
+        assert!((wrap_angle(0.0) - 0.0).abs() < 1e-10);
+        assert!((wrap_angle(PI) - PI).abs() < 1e-10);
+        assert!((wrap_angle(-PI) - (-PI)).abs() < 1e-10);
+        assert!((wrap_angle(2.0 * PI) - 0.0).abs() < 1e-10);
+        assert!((wrap_angle(3.0 * PI) - PI).abs() < 1e-10);
+        assert!((wrap_angle(-3.0 * PI) - (-PI)).abs() < 1e-10);
     }
 
     /// Pearson r and the slope of `want` regressed on `obs`, inside `mask`.
@@ -850,7 +838,7 @@ mod tests {
                 }
             }
         }
-        let wrapped: Vec<f64> = truth.iter().map(|&v| wrap(v)).collect();
+        let wrapped: Vec<f64> = truth.iter().map(|&v| wrap_angle(v)).collect();
         (wrapped, truth, ramp, blob, mask)
     }
 
@@ -961,7 +949,7 @@ mod tests {
                 }
             }
         }
-        let wrapped = truth.iter().map(|&v| wrap(v)).collect();
+        let wrapped = truth.iter().map(|&v| wrap_angle(v)).collect();
         (wrapped, truth, grid)
     }
 
@@ -1019,7 +1007,7 @@ mod tests {
             truth[i + j * n + k * n * n] = 0.35 * x + 0.2 * y + 0.15 * z
                 + 12.0 * (-(x * x + y * y + z * z) / 128.0).exp();
         }}}
-        let wrapped: Vec<f64> = truth.iter().map(|&v| wrap(v)).collect();
+        let wrapped: Vec<f64> = truth.iter().map(|&v| wrap_angle(v)).collect();
         let mask = vec![1u8; truth.len()];
         let r = |u: &[f64]| {
             let m = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;

@@ -116,6 +116,25 @@ pub(crate) fn largest_component(
     label.iter().map(|&l| (l == best) as u8).collect()
 }
 
+/// The 6-connected pieces of the background (zero voxels) of `mask`, labelled as [`label`] does
+/// (`labels`, `sizes`), and for each piece whether it reaches the edge of the grid. A piece that
+/// does not is a hole.
+pub(crate) fn background_pieces(mask: &[u8], dims: (usize, usize, usize)) -> (Vec<u32>, Vec<usize>, Vec<bool>) {
+    let (nx, ny, nz) = dims;
+    let background: Vec<u8> = mask.iter().map(|&m| (m == 0) as u8).collect();
+    let (labels, sizes) = label(&background, dims, Connectivity::Face);
+    let mut reaches_edge = vec![false; sizes.len()];
+    for (i, &l) in labels.iter().enumerate() {
+        if l != 0 {
+            let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+            if x == 0 || y == 0 || z == 0 || x + 1 == nx || y + 1 == ny || z + 1 == nz {
+                reaches_edge[l as usize] = true;
+            }
+        }
+    }
+    (labels, sizes, reaches_edge)
+}
+
 /// The separate pieces of a mask and the holes it encloses; see [`mask_components`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaskComponents {
@@ -138,21 +157,10 @@ pub struct MaskComponents {
 /// # Errors
 /// [`InputError`] if `mask` does not have `nx·ny·nz` voxels.
 pub fn mask_components(mask: &[u8], dims: (usize, usize, usize)) -> Result<MaskComponents, InputError> {
-    let (nx, ny, nz) = dims;
-    check_len("mask components: mask", mask.len(), nx * ny * nz)?;
+    check_len("mask components: mask", mask.len(), dims.0 * dims.1 * dims.2)?;
     let (_, mut pieces) = label(mask, dims, Connectivity::Full);
     pieces.remove(0);
-    let background: Vec<u8> = mask.iter().map(|&m| (m == 0) as u8).collect();
-    let (labels, sizes) = label(&background, dims, Connectivity::Face);
-    let mut reaches_edge = vec![false; sizes.len()];
-    for (i, &l) in labels.iter().enumerate() {
-        if l != 0 {
-            let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
-            if x == 0 || y == 0 || z == 0 || x + 1 == nx || y + 1 == ny || z + 1 == nz {
-                reaches_edge[l as usize] = true;
-            }
-        }
-    }
+    let (_, sizes, reaches_edge) = background_pieces(mask, dims);
     let holes = sizes.iter().zip(&reaches_edge).skip(1).filter(|(_, &edge)| !edge).map(|(&n, _)| n).collect();
     Ok(MaskComponents { pieces, holes })
 }
@@ -191,6 +199,20 @@ mod tests {
         assert_eq!(sizes, vec![0, 2]);
         let (_, sizes) = label_components(&mask, dims, Connectivity::Face).unwrap();
         assert_eq!(sizes, vec![0, 1, 1]);
+    }
+
+    #[test]
+    fn background_pieces_find_a_hole_and_the_outside() {
+        // A line of three zeros inside a 5³ block of ones, and the block's surrounding zeros.
+        let n = 7;
+        let mut mask = vec![0u8; n * n * n];
+        for z in 1..6 { for y in 1..6 { for x in 1..6 { mask[x + n * (y + n * z)] = 1; } } }
+        for x in 2..5 { mask[x + n * (3 + n * 3)] = 0; }
+        let (labels, sizes, reaches_edge) = background_pieces(&mask, (n, n, n));
+        let hole = labels[2 + n * (3 + n * 3)] as usize;
+        assert_eq!((sizes[hole], reaches_edge[hole]), (3, false));
+        assert!(reaches_edge[labels[0] as usize]);
+        assert_eq!(sizes.len(), 3);
     }
 
     #[test]

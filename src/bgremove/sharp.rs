@@ -150,7 +150,7 @@ use num_complex::Complex64;
 use crate::Grid;
 use crate::fft::{fft3d, ifft3d, fft_real_kernel, Fft3dWorkspace};
 use crate::kernels::smv::{smv_kernel, erode_mask_smv};
-use crate::utils::padding::qsmjl_fast_fft_size;
+use crate::utils::padding::{pad3d, qsmjl_fast_fft_size};
 
 /// QSM.jl's threshold for "the whole ball fits in the mask": `S ∗ mask > 1 − √eps(Float64)`
 /// (`δ` in `src/bgremove/sharp.jl` `_sharp!`, fde4b92). Shared by [`SharpVariant::QsmJl`] and
@@ -251,16 +251,8 @@ fn sharp_sepia(
     let pgrid = Grid::new(px, py, pz, grid.vsx(), grid.vsy(), grid.vsz());
     let n = px * py * pz;
     let at = |i: usize, j: usize, k: usize| i + px * (j + py * k);
-    let pad = |x: &dyn Fn(usize) -> f64| {
-        let mut out = vec![Complex64::new(0.0, 0.0); n];
-        for k in 0..nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    out[at(i, j, k)] = Complex64::new(x(i + nx * (j + ny * k)), 0.0);
-                }
-            }
-        }
-        out
+    let pad = |x: &[f64]| -> Vec<Complex64> {
+        pad3d(x, grid.dims, (px, py, pz)).into_iter().map(|v| Complex64::new(v, 0.0)).collect()
     };
     let mut fft = Fft3dWorkspace::new(px, py, pz);
 
@@ -272,7 +264,7 @@ fn sharp_sepia(
     fft.fft3d(&mut s);
 
     // 2. Mask = SMV(Mask, matrix_size, voxel_size, radius) > 0.999 (MATLAB's > compares real parts)
-    let mut m = pad(&|l| mask[l] as f64);
+    let mut m = pad(&mask.iter().map(|&v| v as f64).collect::<Vec<_>>());
     fft.fft3d(&mut m);
     for (x, k) in m.iter_mut().zip(&s) {
         *x *= k;
@@ -282,7 +274,7 @@ fn sharp_sepia(
     drop(m);
 
     // 3. kernel = 1 - S; iFreq = ifftn(fftn(iFreq).*kernel).*Mask
-    let mut f = pad(&|l| field[l]);
+    let mut f = pad(field);
     fft.fft3d(&mut f);
     for (x, k) in f.iter_mut().zip(&s) {
         *x *= Complex64::new(1.0, 0.0) - k;

@@ -171,6 +171,7 @@ use crate::Grid;
 use crate::error::InputError;
 use crate::fft::{fft3d, ifft3d, fft_real_kernel, Fft3dWorkspace};
 use crate::kernels::smv::{smv_kernel, erode_mask_smv};
+use crate::utils::padding::pad3d;
 use crate::utils::vec_norm;
 
 /// Largest sub-voxel factor `tdcsmv.m`'s search for an integral `voxel_size(1)·w` tries before
@@ -406,19 +407,8 @@ fn ismv_wen2014(
     let (px, py, pz) = (nx + nx % 2, ny + ny % 2, nz + nz % 2);
     let n = px * py * pz;
     let at = |i: usize, j: usize, k: usize| i + px * (j + py * k);
-    let pad = |x: &dyn Fn(usize) -> f64| {
-        let mut out = vec![0.0; n];
-        for k in 0..nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    out[at(i, j, k)] = x(i + nx * (j + ny * k));
-                }
-            }
-        }
-        out
-    };
-    let ifreq = pad(&|l| field[l]);
-    let m0 = pad(&|l| (mask[l] != 0) as u8 as f64);
+    let ifreq = pad3d(field, grid.dims, (px, py, pz));
+    let m0: Vec<f64> = pad3d(mask, grid.dims, (px, py, pz)).iter().map(|&v| (v != 0) as u8 as f64).collect();
     let mut fft = Fft3dWorkspace::new(px, py, pz);
     let to_c = |x: &[f64]| -> Vec<Complex64> { x.iter().map(|&v| Complex64::new(v, 0.0)).collect() };
 

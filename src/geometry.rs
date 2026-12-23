@@ -127,9 +127,7 @@ pub fn ras_axes(affine: &[f64; 16]) -> [usize; 3] {
 }
 
 fn invert_3x3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
-    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    let det = det3(&m);
     if det.abs() < 1e-12 {
         return None;
     }
@@ -322,22 +320,16 @@ pub struct GridMap {
     inv_src: [[f64; 4]; 3],
 }
 
-/// Invert the 3×3 of an affine and fold in its translation, giving world→voxel as a 3×4.
-pub(crate) fn world_to_voxel(affine: &[f64; 16]) -> Option<[[f64; 4]; 3]> {
-    let r = [
-        [affine[0], affine[1], affine[2]],
-        [affine[4], affine[5], affine[6]],
-        [affine[8], affine[9], affine[10]],
-    ];
-    let t = [affine[3], affine[7], affine[11]];
-    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+/// The determinant of a 3×3 matrix.
+fn det3(r: &[[f64; 3]; 3]) -> f64 {
+    r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
         - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let id = 1.0 / det;
-    let inv = [
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+}
+
+/// The adjugate of `r` scaled by `id`: `r⁻¹` when `id = 1 / det(r)`.
+fn adjugate_times(r: &[[f64; 3]; 3], id: f64) -> [[f64; 3]; 3] {
+    [
         [
             (r[1][1] * r[2][2] - r[1][2] * r[2][1]) * id,
             (r[0][2] * r[2][1] - r[0][1] * r[2][2]) * id,
@@ -353,7 +345,22 @@ pub(crate) fn world_to_voxel(affine: &[f64; 16]) -> Option<[[f64; 4]; 3]> {
             (r[0][1] * r[2][0] - r[0][0] * r[2][1]) * id,
             (r[0][0] * r[1][1] - r[0][1] * r[1][0]) * id,
         ],
+    ]
+}
+
+/// Invert the 3×3 of an affine and fold in its translation, giving world→voxel as a 3×4.
+pub(crate) fn world_to_voxel(affine: &[f64; 16]) -> Option<[[f64; 4]; 3]> {
+    let r = [
+        [affine[0], affine[1], affine[2]],
+        [affine[4], affine[5], affine[6]],
+        [affine[8], affine[9], affine[10]],
     ];
+    let t = [affine[3], affine[7], affine[11]];
+    let det = det3(&r);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = adjugate_times(&r, 1.0 / det);
     let mut out = [[0.0f64; 4]; 3];
     for (i, row) in out.iter_mut().enumerate() {
         row[..3].copy_from_slice(&inv[i]);
@@ -684,27 +691,9 @@ pub fn axial_grid_for(
         ((world_max[2] - world_min[2]) / vsz).ceil() as usize + 1,
     );
 
-    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
-        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+    let det = det3(&r);
     let inv_det = if det.abs() < 1e-12 { 0.0 } else { 1.0 / det };
-    let inv_r = [
-        [
-            (r[1][1] * r[2][2] - r[1][2] * r[2][1]) * inv_det,
-            (r[0][2] * r[2][1] - r[0][1] * r[2][2]) * inv_det,
-            (r[0][1] * r[1][2] - r[0][2] * r[1][1]) * inv_det,
-        ],
-        [
-            (r[1][2] * r[2][0] - r[1][0] * r[2][2]) * inv_det,
-            (r[0][0] * r[2][2] - r[0][2] * r[2][0]) * inv_det,
-            (r[0][2] * r[1][0] - r[0][0] * r[1][2]) * inv_det,
-        ],
-        [
-            (r[1][0] * r[2][1] - r[1][1] * r[2][0]) * inv_det,
-            (r[0][1] * r[2][0] - r[0][0] * r[2][1]) * inv_det,
-            (r[0][0] * r[1][1] - r[0][1] * r[1][0]) * inv_det,
-        ],
-    ];
+    let inv_r = adjugate_times(&r, inv_det);
 
     AxialGrid {
         dims,

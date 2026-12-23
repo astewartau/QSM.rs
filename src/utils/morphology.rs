@@ -7,7 +7,8 @@
 //! - [`signal_gated_erosion`] — erode only low-signal boundary voxels ([`signal_erosion`])
 
 use crate::Grid;
-use crate::utils::bias_correction::{check_volume, idx3d};
+use crate::utils::bias_correction::check_volume;
+use crate::utils::connected::background_pieces;
 
 pub mod signal_erosion;
 pub use signal_erosion::{signal_gated_erosion, SignalErosionParams};
@@ -139,7 +140,7 @@ pub fn dilate_mask(mask: &[u8], grid: &Grid, iterations: usize) -> Vec<u8> {
 
 /// Erode a binary mask with a spherical structuring element of `radius` voxels. Voxels whose
 /// ball crosses the volume edge are removed (unlike MATLAB's `imerode`: see
-/// [`imerode_sphere`]).
+/// [`imerode_sphere`]), as `scipy.ndimage.binary_erosion` with `border_value=0` does.
 pub(crate) fn erode_ball(mask: &[u8], nx: usize, ny: usize, nz: usize, radius: i32) -> Vec<u8> {
     erode_ball_padded(mask, nx, ny, nz, radius, false)
 }
@@ -286,60 +287,6 @@ pub fn morphological_close(mask: &[u8], grid: &Grid, radius: i32) -> Vec<u8> {
     erode_ball(&dilated, nx, ny, nz, radius)
 }
 
-/// Find connected component using flood fill (6-connectivity in 3D)
-fn flood_fill_component(
-    mask: &[u8],
-    visited: &mut [bool],
-    start: usize,
-    nx: usize, ny: usize, nz: usize,
-) -> Vec<usize> {
-    let mut component = Vec::new();
-    let mut stack = vec![start];
-
-    while let Some(idx) = stack.pop() {
-        if visited[idx] || mask[idx] != 0 {
-            continue;
-        }
-
-        visited[idx] = true;
-        component.push(idx);
-
-        // Get 3D coordinates
-        let k = idx / (nx * ny);
-        let rem = idx % (nx * ny);
-        let j = rem / nx;
-        let i = rem % nx;
-
-        // 6-connectivity neighbors
-        if i > 0 {
-            let n = idx3d(i - 1, j, k, nx, ny);
-            if !visited[n] && mask[n] == 0 { stack.push(n); }
-        }
-        if i + 1 < nx {
-            let n = idx3d(i + 1, j, k, nx, ny);
-            if !visited[n] && mask[n] == 0 { stack.push(n); }
-        }
-        if j > 0 {
-            let n = idx3d(i, j - 1, k, nx, ny);
-            if !visited[n] && mask[n] == 0 { stack.push(n); }
-        }
-        if j + 1 < ny {
-            let n = idx3d(i, j + 1, k, nx, ny);
-            if !visited[n] && mask[n] == 0 { stack.push(n); }
-        }
-        if k > 0 {
-            let n = idx3d(i, j, k - 1, nx, ny);
-            if !visited[n] && mask[n] == 0 { stack.push(n); }
-        }
-        if k + 1 < nz {
-            let n = idx3d(i, j, k + 1, nx, ny);
-            if !visited[n] && mask[n] == 0 { stack.push(n); }
-        }
-    }
-
-    component
-}
-
 /// Fill holes in a binary mask
 ///
 /// Matches MriResearchTools.jl's fill_holes function (771eadf; to the voxel against it in the
@@ -347,40 +294,15 @@ fn flood_fill_component(
 /// Fills connected components of zeros (holes) up to max_hole_size.
 /// Uses 6-connectivity for 3D.
 pub fn fill_holes(mask: &[u8], grid: &Grid, max_hole_size: usize) -> Vec<u8> {
-    let (nx, ny, nz) = grid.dims;
-    let n_total = check_volume("fill_holes: mask", mask.len(), grid);
-    let mut result = mask.to_vec();
-    let mut visited = vec![false; n_total];
-
-    // Find all connected components of zeros (potential holes)
-    for idx in 0..n_total {
-        if mask[idx] == 0 && !visited[idx] {
-            let component = flood_fill_component(mask, &mut visited, idx, nx, ny, nz);
-
-            // Check if this component touches the boundary
-            let mut touches_boundary = false;
-            for &cidx in &component {
-                let k = cidx / (nx * ny);
-                let rem = cidx % (nx * ny);
-                let j = rem / nx;
-                let i = rem % nx;
-
-                if i == 0 || i == nx - 1 || j == 0 || j == ny - 1 || k == 0 || k == nz - 1 {
-                    touches_boundary = true;
-                    break;
-                }
-            }
-
-            // Fill if it's a hole (doesn't touch boundary) and small enough
-            if !touches_boundary && component.len() <= max_hole_size {
-                for cidx in component {
-                    result[cidx] = 1;
-                }
-            }
-        }
-    }
-
-    result
+    check_volume("fill_holes: mask", mask.len(), grid);
+    let (labels, sizes, reaches_edge) = background_pieces(mask, grid.dims);
+    mask.iter()
+        .zip(&labels)
+        .map(|(&m, &l)| {
+            let l = l as usize;
+            if l != 0 && !reaches_edge[l] && sizes[l] <= max_hole_size { 1 } else { m }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -625,34 +547,6 @@ mod tests {
     #[should_panic(expected = "fill_holes: mask has 216 voxels but the grid is 8x8x8 (512 voxels)")]
     fn fill_holes_refuses_mask_not_matching_grid() {
         fill_holes(&vec![1u8; 6 * 6 * 6], &grid(8, 8, 8), 10);
-    }
-
-    // =====================================================================
-    // Tests for flood_fill_component
-    // =====================================================================
-
-    #[test]
-    fn test_flood_fill_component_single() {
-        let mask = vec![1u8; 27]; // 3x3x3 all filled => no zeros
-        let mut visited = vec![false; 27];
-        // Start at a filled voxel -> should find nothing (mask[idx] != 0)
-        let component = flood_fill_component(&mask, &mut visited, 0, 3, 3, 3);
-        assert!(component.is_empty(), "All filled mask should have no zero component");
-    }
-
-    #[test]
-    fn test_flood_fill_component_connected_zeros() {
-        let n = 5;
-        let n_total = n * n * n;
-        let mut mask = vec![1u8; n_total];
-        // Create a connected line of zeros along x at j=2, k=2
-        for i in 1..4 {
-            mask[i + 2 * n + 2 * n * n] = 0;
-        }
-        let mut visited = vec![false; n_total];
-        let start = 1 + 2 * n + 2 * n * n;
-        let component = flood_fill_component(&mask, &mut visited, start, n, n, n);
-        assert_eq!(component.len(), 3, "Should find 3 connected zero voxels");
     }
 
     /// `bwmorph3`'s majority: set where at least 14 of the 27 voxels around (and at) a voxel
