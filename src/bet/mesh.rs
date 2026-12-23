@@ -64,77 +64,47 @@ pub fn bet2_vertex_normals(vertices: &[[f64; 3]], faces: &[[usize; 3]]) -> Vec<[
     normals
 }
 
-/// Compute mean edge length for vertices already in mm coordinates
-pub fn compute_mean_edge_length_mm(vertices_mm: &[[f64; 3]], faces: &[[usize; 3]]) -> f64 {
-    let mut total_length = 0.0;
-    let mut count = 0;
-
-    for &[i0, i1, i2] in faces {
-        // Edge v0-v1
-        let dx = vertices_mm[i1][0] - vertices_mm[i0][0];
-        let dy = vertices_mm[i1][1] - vertices_mm[i0][1];
-        let dz = vertices_mm[i1][2] - vertices_mm[i0][2];
-        total_length += (dx*dx + dy*dy + dz*dz).sqrt();
-
-        // Edge v1-v2
-        let dx = vertices_mm[i2][0] - vertices_mm[i1][0];
-        let dy = vertices_mm[i2][1] - vertices_mm[i1][1];
-        let dz = vertices_mm[i2][2] - vertices_mm[i1][2];
-        total_length += (dx*dx + dy*dy + dz*dz).sqrt();
-
-        // Edge v2-v0
-        let dx = vertices_mm[i0][0] - vertices_mm[i2][0];
-        let dy = vertices_mm[i0][1] - vertices_mm[i2][1];
-        let dz = vertices_mm[i0][2] - vertices_mm[i2][2];
-        total_length += (dx*dx + dy*dy + dz*dz).sqrt();
-
-        count += 3;
+/// bet2's `Mpoint::medium_distance_of_neighbours` averaged over the vertices: the mean over
+/// vertices of the mean distance to their neighbours. bet2 uses it as `l` in the surface
+/// evolution (`bet2.cpp`, `step_of_computation`) and as `ml` in `Mesh::self_intersection`.
+pub fn mean_neighbour_distance(vs: &[[f64; 3]], neighbor_matrix: &[Vec<usize>], neighbor_counts: &[usize]) -> f64 {
+    let mut total = 0.0;
+    for i in 0..vs.len() {
+        let mut li = 0.0;
+        for j in 0..neighbor_counts[i] {
+            let q = vs[neighbor_matrix[i][j]];
+            li += ((q[0] - vs[i][0]).powi(2) + (q[1] - vs[i][1]).powi(2) + (q[2] - vs[i][2]).powi(2)).sqrt();
+        }
+        total += li / neighbor_counts[i] as f64;
     }
-
-    if count > 0 {
-        total_length / count as f64
-    } else {
-        1.0
-    }
+    total / vs.len() as f64
 }
 
-/// Compute distance between two vertices (already in mm)
-fn vertex_distance(v1: &[f64; 3], v2: &[f64; 3]) -> f64 {
-    let dx = v2[0] - v1[0];
-    let dy = v2[1] - v1[1];
-    let dz = v2[2] - v1[2];
-    (dx * dx + dy * dy + dz * dz).sqrt()
-}
-
-/// Compute self-intersection heuristic by comparing vertex distances
-/// between current and original mesh.
+/// bet2's `Mesh::self_intersection` (Bostrix/FSL-BET2 d5acd7f, `meshclass/mesh.cpp:940-975`):
+/// how far the evolved surface has folded onto itself, compared with the starting sphere.
+/// `bet2.cpp:808-849` reruns the evolution with stronger smoothing while this is over 4000.
 ///
-/// This is based on FSL-BET2's self_intersection method which:
-/// 1. Computes mean edge length for both meshes (ml, mlo)
-/// 2. For vertex pairs that are currently close (< ml apart), checks if they've
-///    gotten significantly closer than they were in the original mesh
-/// 3. Accumulates squared differences in normalized distances
+/// `ml` and `mlo` are [`mean_neighbour_distance`] of the current and the original mesh. For
+/// every ordered pair of vertices `(i, j)`, `j ≠ i` and `j` not a neighbour of `i` (bet2's
+/// `operator<` on `Mpoint`: `j`'s position equals a neighbour's within 1e-8 per axis), that is
+/// now closer than `ml`, it adds `(|i − j| / ml − |i₀ − j₀| / mlo)²`. Like bet2 it visits all
+/// pairs, so each unordered pair counts twice, in bet2's order; 2562 vertices (the default
+/// mesh) make 6.6 M distance checks per pass.
 ///
-/// Returns a scalar value where > 4000 indicates likely self-intersection.
-/// The threshold of 4000 matches FSL-BET2's self_intersection_threshold.
-///
-/// Note: Vertices are expected to be in mm coordinates.
+/// Vertices are in mm.
 pub fn self_intersection_heuristic(
     current_vertices: &[[f64; 3]],
     original_vertices: &[[f64; 3]],
-    faces: &[[usize; 3]],
-    _voxel_size: &[f64; 3], // kept for API compatibility, not used (vertices are in mm)
+    neighbor_matrix: &[Vec<usize>],
+    neighbor_counts: &[usize],
 ) -> f64 {
     if current_vertices.len() != original_vertices.len() {
         return f64::MAX;
     }
 
     let n = current_vertices.len();
-
-    // Compute mean edge length for normalization (like FSL's ml and mlo)
-    // Vertices are in mm, so use the mm version
-    let ml = compute_mean_edge_length_mm(current_vertices, faces);
-    let mlo = compute_mean_edge_length_mm(original_vertices, faces);
+    let ml = mean_neighbour_distance(current_vertices, neighbor_matrix, neighbor_counts);
+    let mlo = mean_neighbour_distance(original_vertices, neighbor_matrix, neighbor_counts);
 
     if ml < 1e-10 || mlo < 1e-10 {
         return f64::MAX;
@@ -142,34 +112,29 @@ pub fn self_intersection_heuristic(
 
     let ml_sq = ml * ml;
     let mut intersection = 0.0;
-
-    // FSL compares all vertex pairs, but only counts pairs where current distance < ml
-    // This detects when non-adjacent vertices have gotten too close (mesh folding)
-    // For efficiency, we sample a subset of pairs for large meshes
-    let step = if n > 500 { (n / 500).max(1) } else { 1 };
-
-    for i in (0..n).step_by(step) {
-        for j in (i + 1..n).step_by(step) {
-            // Current distance squared (vertices already in mm)
-            let dx = current_vertices[j][0] - current_vertices[i][0];
-            let dy = current_vertices[j][1] - current_vertices[i][1];
-            let dz = current_vertices[j][2] - current_vertices[i][2];
-            let curr_dist_sq = dx * dx + dy * dy + dz * dz;
-
-            // Only consider pairs that are currently close (< ml apart)
-            // This is the key insight from FSL - we're looking for folding
-            if curr_dist_sq < ml_sq {
-                let curr_dist = curr_dist_sq.sqrt();
-                let orig_dist = vertex_distance(&original_vertices[i], &original_vertices[j]);
-
-                // Normalize distances
-                let dist = curr_dist / ml;
-                let disto = orig_dist / mlo;
-
-                // Accumulate squared difference
-                let diff = dist - disto;
-                intersection += diff * diff;
+    for i in 0..n {
+        let p = current_vertices[i];
+        let po = original_vertices[i];
+        for j in 0..n {
+            if j == i {
+                continue;
             }
+            let q = current_vertices[j];
+            let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] >= ml_sq {
+                continue;
+            }
+            let adjacent = neighbor_matrix[i][..neighbor_counts[i]].iter().any(|&k| {
+                let a = current_vertices[k];
+                (a[0] - q[0]).abs() < 1e-8 && (a[1] - q[1]).abs() < 1e-8 && (a[2] - q[2]).abs() < 1e-8
+            });
+            if adjacent {
+                continue;
+            }
+            let qo = original_vertices[j];
+            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / ml;
+            let disto = ((po[0] - qo[0]).powi(2) + (po[1] - qo[1]).powi(2) + (po[2] - qo[2]).powi(2)).sqrt() / mlo;
+            intersection += (dist - disto) * (dist - disto);
         }
     }
 
@@ -264,46 +229,12 @@ mod tests {
 
 
     #[test]
-    fn test_compute_mean_edge_length_mm_unit_triangle() {
-        let vertices_mm: Vec<[f64; 3]> = vec![
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-        ];
-        let faces = vec![[0, 1, 2]];
-
-        let mel = compute_mean_edge_length_mm(&vertices_mm, &faces);
-        // Edge lengths: 1.0, 1.0, sqrt(2) = 1.414
-        // Mean = (1 + 1 + 1.414) / 3 = 1.138
-        let expected = (1.0 + 1.0 + 2.0_f64.sqrt()) / 3.0;
-        assert!((mel - expected).abs() < 1e-10, "mel={}, expected={}", mel, expected);
-    }
-
-    #[test]
-    fn test_compute_mean_edge_length_mm_empty_faces() {
-        let vertices_mm: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0]];
-        let faces: Vec<[usize; 3]> = vec![];
-
-        let mel = compute_mean_edge_length_mm(&vertices_mm, &faces);
-        // With no faces, should return fallback of 1.0
-        assert!((mel - 1.0).abs() < 1e-10);
-    }
-
-
-    #[test]
-    fn test_compute_mean_edge_length_mm_icosphere() {
-        // Icosphere with subdivision 2, scaled by radius 5.0
-        let (unit_verts, faces) = bet2_icosa(3);
-        let radius = 5.0;
-        let vertices_mm: Vec<[f64; 3]> = unit_verts
-            .iter()
-            .map(|v| [v[0] * radius, v[1] * radius, v[2] * radius])
-            .collect();
-
-        let mel = compute_mean_edge_length_mm(&vertices_mm, &faces);
-        assert!(mel > 0.0 && mel.is_finite(), "mel should be positive and finite, got {}", mel);
-        // For a sphere of radius 5, edges should be a fraction of the radius
-        assert!(mel < radius, "Edge length should be smaller than radius");
+    fn mean_neighbour_distance_averages_each_vertex_mean_over_vertices() {
+        // Right triangle with legs 1: vertex 0 sees 1 and 1, vertices 1 and 2 see 1 and sqrt(2).
+        let vertices: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let (nm, nc) = build_neighbor_matrix(3, &[[0, 1, 2]], 6);
+        let expected = (1.0 + 2.0 * (1.0 + 2.0_f64.sqrt()) / 2.0) / 3.0;
+        assert!((mean_neighbour_distance(&vertices, &nm, &nc) - expected).abs() < 1e-12);
     }
 
     #[test]
@@ -345,35 +276,17 @@ mod tests {
     }
 
     #[test]
-    fn test_vertex_distance() {
-        let v1 = [0.0, 0.0, 0.0];
-        let v2 = [3.0, 4.0, 0.0];
-        let d = vertex_distance(&v1, &v2);
-        assert!((d - 5.0).abs() < 1e-10, "Expected 5.0, got {}", d);
-
-        // Same point
-        let d0 = vertex_distance(&v1, &v1);
-        assert!((d0 - 0.0).abs() < 1e-10);
-
-        // 3D case
-        let v3 = [1.0, 2.0, 3.0];
-        let v4 = [4.0, 6.0, 3.0];
-        let d34 = vertex_distance(&v3, &v4);
-        let expected = (9.0 + 16.0 + 0.0_f64).sqrt();
-        assert!((d34 - expected).abs() < 1e-10);
-    }
-
-    #[test]
     fn test_self_intersection_heuristic_no_intersection() {
         // An icosphere that hasn't changed should have very low score
         let (vertices, faces) = bet2_icosa(2);
+        let (nm, nc) = build_neighbor_matrix(vertices.len(), &faces, 6);
         let radius = 5.0;
         let scaled: Vec<[f64; 3]> = vertices
             .iter()
             .map(|v| [v[0] * radius, v[1] * radius, v[2] * radius])
             .collect();
 
-        let score = self_intersection_heuristic(&scaled, &scaled, &faces, &[1.0, 1.0, 1.0]);
+        let score = self_intersection_heuristic(&scaled, &scaled, &nm, &nc);
         // Identical meshes should yield 0 (no differences)
         assert!((score - 0.0).abs() < 1e-6, "Expected ~0, got {}", score);
     }
@@ -382,6 +295,7 @@ mod tests {
     fn test_self_intersection_heuristic_expanded_mesh() {
         // Slightly expand the mesh uniformly -- should not indicate self-intersection
         let (vertices, faces) = bet2_icosa(2);
+        let (nm, nc) = build_neighbor_matrix(vertices.len(), &faces, 6);
         let radius = 5.0;
         let original: Vec<[f64; 3]> = vertices
             .iter()
@@ -393,7 +307,7 @@ mod tests {
             .map(|v| [v[0] * radius * 1.1, v[1] * radius * 1.1, v[2] * radius * 1.1])
             .collect();
 
-        let score = self_intersection_heuristic(&expanded, &original, &faces, &[1.0, 1.0, 1.0]);
+        let score = self_intersection_heuristic(&expanded, &original, &nm, &nc);
         assert!(score.is_finite(), "Score should be finite, got {}", score);
         // Uniform expansion should have a very low score (no folding)
         assert!(score < 4000.0, "Uniform expansion should not trigger self-intersection, score={}", score);
@@ -401,11 +315,11 @@ mod tests {
 
     #[test]
     fn test_self_intersection_heuristic_mismatched_vertices() {
-        let faces = vec![[0, 1, 2]];
+        let (nm, nc) = build_neighbor_matrix(3, &[[0, 1, 2]], 6);
         let v1: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let v2: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]; // wrong size
 
-        let score = self_intersection_heuristic(&v1, &v2, &faces, &[1.0, 1.0, 1.0]);
+        let score = self_intersection_heuristic(&v1, &v2, &nm, &nc);
         assert_eq!(score, f64::MAX);
     }
 
@@ -413,6 +327,7 @@ mod tests {
     fn test_self_intersection_heuristic_collapsed_mesh() {
         // Collapse all vertices to the center -- extreme folding
         let (vertices, faces) = bet2_icosa(2);
+        let (nm, nc) = build_neighbor_matrix(vertices.len(), &faces, 6);
         let radius = 5.0;
         let original: Vec<[f64; 3]> = vertices
             .iter()
@@ -422,9 +337,34 @@ mod tests {
         // Collapse to a single point
         let collapsed: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0]; vertices.len()];
 
-        let score = self_intersection_heuristic(&collapsed, &original, &faces, &[1.0, 1.0, 1.0]);
+        let score = self_intersection_heuristic(&collapsed, &original, &nm, &nc);
         // All vertices at same point means ml ~ 0, which should give MAX
         assert_eq!(score, f64::MAX, "Collapsed mesh should have MAX score");
     }
 
+    #[test]
+    fn self_intersection_skips_neighbours_as_bet2_does() {
+        // In a single triangle every pair is adjacent, so however it is squashed bet2 adds nothing.
+        let original: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let squashed: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.05, 0.1, 0.0]];
+        let (nm, nc) = build_neighbor_matrix(3, &[[0, 1, 2]], 6);
+        assert_eq!(self_intersection_heuristic(&squashed, &original, &nm, &nc), 0.0);
+    }
+
+    #[test]
+    fn self_intersection_counts_every_ordered_pair_of_non_neighbours() {
+        // Two equal triangles 10 mm apart, brought to 0.1 mm apart: ml = mlo. Pairs closer than
+        // ml: (0,3), (1,4), (2,5) at 0.1 (10 before) and (0,4), (1,3), (0,5), (2,3) at
+        // sqrt(1.01) (sqrt(101) before); bet2 visits each in both orders.
+        let tri = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let shifted = |dz: f64| -> Vec<[f64; 3]> {
+            tri.iter().copied().chain(tri.iter().map(|p| [p[0], p[1], p[2] + dz])).collect()
+        };
+        let (nm, nc) = build_neighbor_matrix(6, &[[0, 1, 2], [3, 4, 5]], 6);
+        let ml = (2.0 + 2.0_f64.sqrt()) / 3.0;
+        let term = |d: f64, d0: f64| (d / ml - d0 / ml).powi(2);
+        let expected = 2.0 * (3.0 * term(0.1, 10.0) + 4.0 * term(1.01_f64.sqrt(), 101.0_f64.sqrt()));
+        let score = self_intersection_heuristic(&shifted(0.1), &shifted(10.0), &nm, &nc);
+        assert!((score - expected).abs() < 1e-9 * expected, "score {score}, expected {expected}");
+    }
 }
