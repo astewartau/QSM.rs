@@ -77,9 +77,8 @@ fn qsmci_r2star(magnitude: &[Vec<f64>]) -> Vec<f64> {
         .collect()
 }
 
-/// The network: QSM.rs's `r2primenet` given the R2* the original's wrapper fits. QSM.rs's own entry
-/// point from the magnitude, `r2primenet_from_magnitude`, fits R2* with ARLO, as the toolbox's
-/// training data did; the wrapper's fit is a stand-in (see `src/utils/r2primenet.rs`).
+/// The network: QSM.rs's `r2primenet` given the R2* the original's wrapper fits. The toolbox's
+/// training data used ARLO; the wrapper's fit is a stand-in (see `src/utils/r2primenet.rs`).
 #[test]
 fn r2primenet_matches_its_original() {
     let d = invivo();

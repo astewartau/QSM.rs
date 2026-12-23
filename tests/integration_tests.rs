@@ -3378,7 +3378,8 @@ fn demean_in_mask(field: &[f64], mask: &[u8]) -> Vec<f64> {
 #[ignore]
 fn test_motion_correction() {
     use qsm_core::geometry::resample_complex_onto;
-    use qsm_core::motion::{correct_motion, MotionParams, MotionReference};
+    use qsm_core::motion::{MotionParams, MotionReference};
+    use qsm_core::pipeline::{run_motion_correction, MotionCorrectionConfig};
 
     let data = TestData::load().expect("Failed to load test data");
     let dims = data.dims;
@@ -3431,15 +3432,17 @@ fn test_motion_correction() {
 
     // --- correct ----------------------------------------------------------------------------
     // Registered on magnitude, applied to the complex pair, with the B0 direction declared from
-    // the sidecar rather than re-read off the (identical) affines.
-    let params = MotionParams {
-        reference: MotionReference::First,
-        declared_b0: Some(data.b0_dir),
-        ..Default::default()
+    // the sidecar (the stage takes it from the metadata) rather than re-read off the (identical)
+    // affines.
+    let config = MotionCorrectionConfig {
+        enabled: true,
+        motion: MotionParams { reference: MotionReference::First, ..Default::default() },
     };
+    let mag_refs: Vec<&[f64]> = mags_moved.iter().map(|m| m.as_slice()).collect();
+    let pha_refs: Vec<&[f64]> = phas_moved.iter().map(|p| p.as_slice()).collect();
     let (corrected, reg_elapsed) = run_timed!(
         "motion correction",
-        correct_motion(&mags_moved, &phas_moved, dims, &affine, Some(&data.mask), &params)
+        run_motion_correction(&pha_refs, &mag_refs, &data.mask, &scan_metadata(&data, None), &config, &mut |_, _| {})
             .expect("motion correction should run")
     );
     let motion = &corrected.motion;
@@ -3517,12 +3520,8 @@ fn test_motion_correction() {
     // rotated echo cannot fill the whole reference grid, and the rest is absence of data rather
     // than a measurement. The same mask scores all three maps, so the comparison is like for
     // like.
-    let scoring_mask: Vec<u8> = data
-        .mask
-        .iter()
-        .zip(corrected.coverage.iter())
-        .map(|(&m, &c)| m & c)
-        .collect();
+    // The stage's mask is the brain mask intersected with that coverage.
+    let scoring_mask: Vec<u8> = corrected.mask.clone();
     let kept = scoring_mask.iter().filter(|&&m| m != 0).count();
     let in_brain = data.mask.iter().filter(|&&m| m != 0).count();
     println!(

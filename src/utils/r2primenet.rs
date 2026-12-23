@@ -43,9 +43,9 @@
 //! 2025, arXiv:2409.14030, §2.1.1). In QSM.rs the measured-R2 counterpart is
 //! [`r2_epg`](super::epg::r2_epg) followed by [`r2prime`](super::epg::r2prime).
 //!
-//! **R2\* fitting.** The training pipeline fitted R2* with ARLO, so
-//! [`r2primenet_from_magnitude`] uses [`arlo`](super::r2star::arlo). Supplying
-//! an R2* map fitted some other way is allowed but moves the input off-distribution.
+//! **R2\* fitting.** The training pipeline fitted R2* with ARLO
+//! ([`arlo`](super::r2star::arlo)). Supplying an R2* map fitted some other way is allowed but
+//! moves the input off-distribution.
 //!
 //! **Array orientation.** R2PRIMEnet shares χ-sepnet's training set and so its orientation
 //! convention: volumes ordered (A-P, L-R, I-S), slice axis along B0. As with
@@ -88,10 +88,9 @@
 //! float32 rounding.
 //!
 //! The entry fits R2* itself with a stand-in for ARLO (log-linear least squares weighted by
-//! magnitude²), so the test gives [`r2primenet`] that fit's R2*. [`r2primenet_from_magnitude`] fits
-//! R2* with ARLO, as the toolbox's training data did (its normalisation file is
-//! `..._romeo_arlo.mat`); on the box the two R2* fits differ by 60 % NRMSE (r 0.89), and the R2′
-//! that follows by 112 %. That is the entry's R2* fit, not the network.
+//! magnitude²), so the test gives [`r2primenet`] that fit's R2*. The toolbox's training data used
+//! ARLO (its normalisation file is `..._romeo_arlo.mat`); on the box that fit and ARLO's differ
+//! by 60 % NRMSE (r 0.89), and the R2′ that follows by 112 %. That is the entry's R2* fit, not the network.
 
 // The parameters and limits are plain Rust and always built, so hosts can carry the settings
 // and check a patch without the networks; only inference needs `onnx`.
@@ -318,43 +317,6 @@ pub fn r2primenet(
         }
     }
     Ok(r2prime)
-}
-
-/// Convenience: fit R2* from multi-echo magnitude with ARLO, then run [`r2primenet`].
-///
-/// `magnitude` is voxel-major `(n_voxels, n_echoes)` and `echo_times` are in **seconds**
-/// (ARLO requires ≥3 increasing echo times; other echo times are [`OnnxError::Domain`]); R2* is 0 outside `mask`. Returns `(r2prime_hz, r2star_hz)` so the caller
-/// can keep the intermediate R2* map.
-#[cfg(feature = "onnx")]
-pub fn r2primenet_from_magnitude(
-    magnitude: &[f64],
-    echo_times: &[f64],
-    mask: &[u8],
-    grid: &Grid,
-    b0_tesla: f64,
-    model_onnx: &[u8],
-    norm: &R2PrimeNetNorm,
-    params: &R2PrimeNetParams,
-    progress: impl FnMut(usize, usize),
-) -> Result<(Vec<f64>, Vec<f64>), OnnxError> {
-    // Echo times ARLO cannot use are refused like any other input the network cannot take.
-    let (n, ne) = (grid.n_total(), echo_times.len());
-    if magnitude.len() != n * ne {
-        return Err(OnnxError::Domain(format!(
-            "R2* fit: magnitude has {} values, expected {}", magnitude.len(), n * ne
-        )));
-    }
-    // arlo takes the echoes stacked echo-slowest
-    let echo_slowest: Vec<f64> = (0..ne).flat_map(|e| (0..n).map(move |v| magnitude[v * ne + e])).collect();
-    let mut r2star = super::r2star::arlo(&echo_slowest, echo_times, n)
-        .map_err(|e| OnnxError::Domain(format!("R2* fit: {e}")))?;
-    for (r, &m) in r2star.iter_mut().zip(mask) {
-        if m == 0 {
-            *r = 0.0;
-        }
-    }
-    let r2prime = r2primenet(&r2star, mask, grid, b0_tesla, model_onnx, norm, params, progress)?;
-    Ok((r2prime, r2star))
 }
 
 #[cfg(test)]
