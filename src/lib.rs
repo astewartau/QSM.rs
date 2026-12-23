@@ -217,7 +217,7 @@ pub mod relaxometry {
         POOL_MULTIPLE,
     };
     #[cfg(feature = "onnx")]
-    pub use crate::utils::r2primenet::{r2primenet, r2primenet_from_magnitude};
+    pub use crate::utils::r2primenet::r2primenet;
 }
 
 /// MP-PCA denoising for multi-volume data (e.g. multi-echo magnitude).

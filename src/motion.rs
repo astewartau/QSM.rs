@@ -33,18 +33,14 @@
 //! that value, carried alongside the volume it belongs to so a caller cannot lose track of which
 //! direction goes with which field map.
 //!
-//! # Two ways to finish
+//! # Using the result
 //!
-//! Having put the series on one grid there are two things to do with it, and they are not
-//! equally safe:
-//!
-//! - **Pass it downstream per volume** ([`correct_motion`]), each field map with its own `bdir`.
-//!   Always correct. With enough orientations and enough spread this *is* COSMOS.
-//! - **Average it** ([`MotionSeries::average_complex`]). Correct for magnitude, and the right
-//!   thing for repeats that barely moved, but it averages phase accumulated under *different*
-//!   dipole-kernel orientations, so it is an approximation that degrades with the rotation it is
-//!   averaging over. [`MotionSeries::rotation_spread_deg`] is the number to look at before
-//!   trusting it.
+//! Once the series is on one grid, each volume goes downstream with its own B0 direction
+//! ([`VolumeMotion::bdir`]). With enough orientations and enough spread that is COSMOS.
+//! Averaging the volumes instead would average phase accumulated under different dipole-kernel
+//! orientations, an approximation that degrades with [`MotionSeries::rotation_spread_deg`].
+//! The pipeline's motion stage ([`crate::pipeline::run_motion_correction`]) puts a multi-echo
+//! series on the reference echo's grid this way.
 //!
 //! # What is deliberately not here
 //!
@@ -57,22 +53,24 @@
 //! # Example
 //!
 //! ```no_run
-//! use qsm_core::motion::{correct_motion, MotionParams, MotionReference};
+//! use qsm_core::motion::{estimate_motion, uniform_series, MotionParams, MotionReference};
 //! # fn f(mags: &[Vec<f64>], phases: &[Vec<f64>], dims: (usize, usize, usize),
 //! #      affine: &[f64; 16], brain: &[u8]) -> Option<()> {
 //! let params = MotionParams {
 //!     reference: MotionReference::First, // the first TE, as the UTE work does
 //!     ..Default::default()
 //! };
-//! let corrected = correct_motion(mags, phases, dims, affine, Some(brain), &params)?;
+//! let series = uniform_series(mags, dims, affine);
+//! let motion = estimate_motion(&series, Some(brain), &params)?;
 //! println!(
 //!     "max tissue displacement {:.2} mm over {:.2}° of rotation",
-//!     corrected.motion.max_displacement_mm(),
-//!     corrected.motion.rotation_spread_deg(),
+//!     motion.max_displacement_mm(),
+//!     motion.rotation_spread_deg(),
 //! );
 //! // Each volume on the reference grid, each with the B0 direction it was acquired under.
-//! for (phase, bdir) in corrected.phases.iter().zip(corrected.bdirs.iter()) {
-//!     let _ = (phase, bdir);
+//! for t in 0..motion.len() {
+//!     let (_magnitude, _phase) = motion.apply_complex(t, &mags[t], &phases[t])?;
+//!     let _bdir = motion.volumes[t].bdir;
 //! }
 //! # Some(()) }
 //! ```
@@ -297,48 +295,6 @@ pub struct MotionSeries {
     /// One entry per input volume, in input order. The reference's own entry is present and is
     /// the identity, so indices line up with the caller's data and nothing has to be skipped.
     pub volumes: Vec<VolumeMotion>,
-}
-
-/// A series of volumes put onto the reference grid, with the B0 direction each was acquired
-/// under. The "pass downstream" half of Tier A.
-#[derive(Clone, Debug)]
-pub struct CorrectedSeries {
-    /// Per-volume magnitude on the reference grid.
-    pub magnitudes: Vec<Vec<f64>>,
-    /// Per-volume wrapped phase on the reference grid, moved through the complex domain so the
-    /// wraps survived.
-    pub phases: Vec<Vec<f64>>,
-    /// Per-volume B0 direction in the reference grid's voxel frame — [`VolumeMotion::bdir`],
-    /// flattened for handing straight to a multi-orientation inversion.
-    pub bdirs: Vec<(f64, f64, f64)>,
-    /// Reference voxels every volume of the series reaches. Resampling can only fill the part of
-    /// the reference grid a rotated volume still covers, so the rest is not data; masking to
-    /// this intersection is what keeps an edge of zeros out of a field fit.
-    pub coverage: Vec<u8>,
-    /// The motion that was estimated and applied.
-    pub motion: MotionSeries,
-}
-
-/// A complex average of a motion-corrected series.
-///
-/// Averaging phase across volumes acquired at **different head orientations** averages phase
-/// accumulated under different dipole-kernel orientations, so this is an approximation whose
-/// error grows with [`MotionSeries::rotation_spread_deg`]. It is exactly right for repeats that
-/// did not rotate, a good approximation for a degree or two, and the wrong tool once the spread
-/// is large enough to matter — at which point the spread is itself the signal, and
-/// [`CorrectedSeries`] with a per-volume `bdir` is the honest path.
-#[derive(Clone, Debug)]
-pub struct MotionAverage {
-    /// Complex-mean magnitude on the reference grid.
-    pub magnitude: Vec<f64>,
-    /// Complex-mean wrapped phase on the reference grid.
-    pub phase: Vec<f64>,
-    /// How many volumes of the series actually reached each reference voxel. `0` means no data,
-    /// not a zero measurement.
-    pub contributions: Vec<u32>,
-    /// Rotation spread the average was taken over, in degrees — [`MotionSeries::rotation_spread_deg`],
-    /// repeated here because it is the number that decides whether the average is trustworthy.
-    pub rotation_spread_deg: f64,
 }
 
 // ---------------------------------------------------------------------- estimation
@@ -627,108 +583,6 @@ impl MotionSeries {
         }
         Some(out)
     }
-
-    /// Complex-average the series onto the reference grid: resample every volume's
-    /// magnitude/phase pair through its recovered transform, then take the complex mean over the
-    /// volumes that reached each voxel.
-    ///
-    /// The plain complex mean, not a magnitude-weighted one: for repeats with the same noise
-    /// level that is the maximum-likelihood combination, and weighting by magnitude would bias
-    /// the result toward whichever volume happened to be brightest.
-    ///
-    /// Read [`MotionAverage`] before using this on a series that rotated.
-    ///
-    /// Returns `None` if the number of magnitude or phase volumes disagrees with the series, or
-    /// if any volume's length disagrees with its own grid.
-    pub fn average_complex<T: AsRef<[f64]>>(
-        &self,
-        magnitudes: &[T],
-        phases: &[T],
-    ) -> Option<MotionAverage> {
-        if magnitudes.len() != self.len() || phases.len() != self.len() {
-            return None;
-        }
-        let (nx, ny, nz) = self.dims();
-        let n_out = nx * ny * nz;
-        let mut re = vec![0.0f64; n_out];
-        let mut im = vec![0.0f64; n_out];
-        let mut contributions = vec![0u32; n_out];
-
-        for t in 0..self.len() {
-            let (mag, pha) = (magnitudes[t].as_ref(), phases[t].as_ref());
-            let v = &self.volumes[t];
-            let (mx, my, mz) = v.transform.moving_dims;
-            if mag.len() != mx * my * mz || pha.len() != mx * my * mz {
-                return None;
-            }
-            let (m, p) = self.apply_complex(t, mag, pha)?;
-            let cover = self.coverage(t)?;
-            for i in 0..n_out {
-                if cover[i] != 0 {
-                    re[i] += m[i] * p[i].cos();
-                    im[i] += m[i] * p[i].sin();
-                    contributions[i] += 1;
-                }
-            }
-        }
-
-        let mut magnitude = vec![0.0f64; n_out];
-        let mut phase = vec![0.0f64; n_out];
-        for i in 0..n_out {
-            if contributions[i] > 0 {
-                let inv = 1.0 / contributions[i] as f64;
-                let (r, m) = (re[i] * inv, im[i] * inv);
-                magnitude[i] = r.hypot(m);
-                phase[i] = m.atan2(r);
-            }
-        }
-
-        Some(MotionAverage {
-            magnitude,
-            phase,
-            contributions,
-            rotation_spread_deg: self.rotation_spread_deg(),
-        })
-    }
-}
-
-/// Estimate the motion across a complex series and put every volume onto the reference grid.
-///
-/// The whole of Tier A in one call, for a series that shares a grid: register on magnitude,
-/// resample the magnitude/phase pair through the complex domain, and carry each volume's B0
-/// direction along with it.
-///
-/// `mask` is optional and lives on the reference volume's grid; see [`estimate_motion`] for what
-/// it buys and for the `None` cases.
-pub fn correct_motion<T: AsRef<[f64]>>(
-    magnitudes: &[T],
-    phases: &[T],
-    dims: (usize, usize, usize),
-    affine: &[f64; 16],
-    mask: Option<&[u8]>,
-    params: &MotionParams,
-) -> Option<CorrectedSeries> {
-    if magnitudes.len() != phases.len() {
-        return None;
-    }
-    let series = uniform_series(magnitudes, dims, affine);
-    let motion = estimate_motion(&series, mask, params)?;
-
-    let mut out_mag = Vec::with_capacity(motion.len());
-    let mut out_pha = Vec::with_capacity(motion.len());
-    for t in 0..motion.len() {
-        let (m, p) = motion.apply_complex(t, magnitudes[t].as_ref(), phases[t].as_ref())?;
-        out_mag.push(m);
-        out_pha.push(p);
-    }
-
-    Some(CorrectedSeries {
-        magnitudes: out_mag,
-        phases: out_pha,
-        bdirs: motion.bdirs(),
-        coverage: motion.common_coverage()?,
-        motion,
-    })
 }
 
 #[cfg(test)]
@@ -1298,73 +1152,6 @@ mod tests {
         assert!(e_complex < 0.15, "complex-domain mean phase error {e_complex} rad");
     }
 
-    // --------------------------------------------------------- averaging
-
-    /// Averaging four repeats, three of which moved, recovers the reference's own complex signal,
-    /// and reports how many repeats reached each voxel.
-    #[test]
-    fn complex_averaging_recovers_the_reference_signal() {
-        let dims = (40, 40, 36);
-        let affine = identity_affine((1.0, 1.0, 1.0));
-        let mag = phantom(dims);
-        let pha = wrapped_ramp(dims);
-
-        let moves = [
-            truth([0.0, 0.0, 1.0], 0.0, [1.5, 0.0, 0.0], dims, &affine),
-            truth([0.0, 0.0, 1.0], 0.0, [0.0, -1.5, 1.0], dims, &affine),
-            truth([0.1, 0.2, 1.0], 2.0, [1.0, 1.0, 0.0], dims, &affine),
-        ];
-        let mut mags = vec![mag.clone()];
-        let mut phas = vec![pha.clone()];
-        for w in &moves {
-            let (m, p) = warp_complex(&mag, &pha, dims, &affine, w);
-            mags.push(m);
-            phas.push(p);
-        }
-
-        let series = uniform_series(&mags, dims, &affine);
-        let motion = estimate_motion(&series, None, &MotionParams::default()).unwrap();
-        let avg = motion.average_complex(&mags, &phas).unwrap();
-
-        let full = avg.contributions.iter().filter(|&&c| c == 4).count();
-        println!(
-            "contributions: {full} of {} voxels see all 4 repeats",
-            avg.contributions.len()
-        );
-        assert!(full > avg.contributions.len() / 2, "most voxels should see every repeat");
-
-        // Score where the phantom has signal and every repeat contributed.
-        let domain: Vec<u8> = mag
-            .iter()
-            .zip(avg.contributions.iter())
-            .map(|(&v, &c)| ((v > 0.2) && c == 4) as u8)
-            .collect();
-        let e_pha = mean_abs_phase_error(&avg.phase, &pha, &domain);
-        let (mut e_mag, mut n) = (0.0f64, 0usize);
-        for i in 0..mag.len() {
-            if domain[i] != 0 {
-                e_mag += (avg.magnitude[i] - mag[i]).abs();
-                n += 1;
-            }
-        }
-        e_mag /= n as f64;
-        println!("average vs reference: mean |phase| {e_pha:.4} rad, mean |magnitude| {e_mag:.4}");
-        assert!(e_pha < 0.1, "averaged phase error {e_pha} rad");
-        assert!(e_mag < 0.1, "averaged magnitude error {e_mag}");
-
-        // Three of the four repeats only translated and the fourth rotated 2 degrees, so the
-        // spread of dipole-kernel orientations the average was taken over is small — which is the
-        // condition under which averaging phase is legitimate at all.
-        println!("rotation spread {:.3} deg", avg.rotation_spread_deg);
-        assert!(
-            avg.rotation_spread_deg < 3.0,
-            "rotation spread {} deg is larger than this series was built with",
-            avg.rotation_spread_deg
-        );
-
-        assert!(motion.average_complex(&mags[..2], &phas).is_none(), "length mismatch");
-    }
-
     /// `rotation_spread_deg` is the angle between the extreme orientations, not the largest
     /// rotation from the reference — and a series that only translated has none of it, however
     /// far it translated.
@@ -1615,62 +1402,6 @@ mod tests {
         assert!(
             motion.volumes[0].rotation_deg > 4.0 && motion.volumes[2].rotation_deg > 4.0,
             "both flanking volumes should have been found to have moved"
-        );
-    }
-
-    /// `correct_motion` is the composition of the pieces, and its coverage is the intersection of
-    /// what every volume reaches — strictly smaller than the grid once anything has moved off the
-    /// edge.
-    #[test]
-    fn correct_motion_composes_and_reports_coverage() {
-        let dims = (40, 40, 36);
-        let affine = identity_affine((1.0, 1.0, 1.0));
-        let mag = phantom(dims);
-        let pha = wrapped_ramp(dims);
-
-        let w = truth([0.1, 0.0, 1.0], 5.0, [2.0, -1.5, 1.0], dims, &affine);
-        let (m1, p1) = warp_complex(&mag, &pha, dims, &affine, &w);
-        let mags = vec![mag.clone(), m1];
-        let phas = vec![pha.clone(), p1];
-
-        let out = correct_motion(&mags, &phas, dims, &affine, None, &MotionParams::default())
-            .expect("correction runs");
-        assert_eq!(out.magnitudes.len(), 2);
-        assert_eq!(out.phases.len(), 2);
-        assert_eq!(out.bdirs.len(), 2);
-        assert_eq!(out.coverage.len(), mag.len());
-        assert_eq!(out.bdirs[0], out.motion.volumes[0].bdir);
-
-        // The reference is resampled through the identity, which is exact rather than merely
-        // close: it is the one volume that never passes through an interpolator.
-        for (i, (&got, &want)) in out.magnitudes[0].iter().zip(mag.iter()).enumerate() {
-            assert!(
-                (got - want).abs() < 1e-9,
-                "the reference must come back untouched, differs at {i}"
-            );
-        }
-
-        // Rotating and shifting takes a slab off the edge of the grid, so the intersection
-        // cannot be the whole volume.
-        let covered = out.coverage.iter().filter(|&&c| c != 0).count();
-        println!("coverage {covered} of {} reference voxels", out.coverage.len());
-        assert!(covered < out.coverage.len(), "a moved volume cannot cover the whole grid");
-        assert!(covered > out.coverage.len() / 2, "and it should still cover most of it");
-
-        // The corrected moved volume agrees with the reference where both have data.
-        let domain: Vec<u8> = mag
-            .iter()
-            .zip(out.coverage.iter())
-            .map(|(&v, &c)| ((v > 0.2) && c != 0) as u8)
-            .collect();
-        let err = mean_abs_phase_error(&out.phases[1], &pha, &domain);
-        println!("corrected phase error {err:.4} rad");
-        assert!(err < 0.2, "corrected phase error {err} rad");
-
-        assert!(
-            correct_motion(&mags, &phas[..1], dims, &affine, None, &MotionParams::default())
-                .is_none(),
-            "magnitude and phase counts must agree"
         );
     }
 }
