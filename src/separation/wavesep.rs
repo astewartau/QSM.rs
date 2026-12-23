@@ -48,23 +48,26 @@
 //! - **D_r:** read per dataset from `params.json` (`Dr_pos`, `Dr_neg`;
 //!   `wavesep/utils/run_wavesep_qsm.py:18`). The authors ship no value, and `Dr_pos ≠ Dr_neg`
 //!   has been supported only since the 2025-04-23 update (README), with a warning. The paper's
-//!   data are 3 T only. The QSM.rs default is therefore not WaveSep's: see the next point.
-//!
-//! # Relaxivity and field strength
-//!
-//! [`WaveSepParams::dr_pos_3t`] and [`WaveSepParams::dr_neg_3t`] are the relaxivities at 3 T,
-//! default [`DR_SHIN_2021`] (137 Hz/ppm), and [`wavesep`] uses them scaled by `b0 / 3`. This is
-//! the convention of [`hc_chisep`](super::hc_chisep) and [`r2star_qsm`](super::r2star_qsm), so
-//! WaveSep reads the same R2' as the same total source as the other analytic methods at every
-//! field strength: static-dephasing R2' is proportional to B0, and the χ-separation toolbox
-//! scales its D_r the same way (`137·B0/2.9`, [`chi_sep_medi`](super::chi_sep_medi)). At
-//! `b0 = 3` the relaxivity is exactly the 3 T value, so 3 T output is unchanged.
+//!   data are 3 T only. The QSM.rs default is therefore not WaveSep's: see "Relaxivity and field
+//!   strength" below.
 //! - **Defaults:** `alpha = 0.2`, `wavelet = db4`, `level = None` (maximum), `Lambda = 0.02`
 //!   (`wavesep/qsm_sep.py:14-18`), `maxit = 100` (`run_wavesep_qsm.py:32`). These match
 //!   [`WaveSepParams`].
 //! - **Orientation:** "All images should be in the LPS orientation"
 //!   (`data/yml/template_qsm.yml:19`). The QSM path uses no B0 direction, so this only fixes
 //!   the wavelet axes.
+//!
+//! # Relaxivity and field strength
+//!
+//! [`WaveSepParams::dr_pos_3t`] and [`WaveSepParams::dr_neg_3t`] are the relaxivities at 3 T,
+//! default [`DR_SHIN_2021`] (137 Hz/ppm), and [`wavesep`] uses them scaled by `b0 / 3`. This is
+//! the convention of [`hc_chisep`](super::hc_chisep) and [`r2star_qsm`](super::r2star_qsm):
+//! static-dephasing R2' is proportional to B0. The χ-separation toolbox also scales its D_r
+//! with the field, from 2.9 T (`137·B0/2.9`, [`chi_sep_medi`](super::chi_sep_medi)), so its
+//! value is 3.4 % above this one at every field strength. Only `b0 = 3` exactly gives the 3 T
+//! value, and with it unchanged output: a Siemens "3 T" scan whose working field strength comes
+//! from its centre frequency (about 2.89 T) gets 132 Hz/ppm, so the R2' term is 3.8 % larger
+//! (`3 / 2.89`).
 //!
 //! Reference:
 //! Fang, Z., Shin, H.-G., van Zijl, P., Li, X., Sulam, J. (2023). "WaveSep: A
