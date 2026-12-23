@@ -4101,3 +4101,152 @@ fn test_pipeline_two_pass() {
     // single pass on correlation (0.44 vs 0.54) while lowering the calcification streak metric.
     assert!(res.correlation > 0.35, "two-pass correlation too low: {}", res.correlation);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Measurement only (branch chore/measure-per-echo-offset, not for merge): per-echo QSM with and
+// without the single-echo phase-offset correction on each echo.
+// ---------------------------------------------------------------------------------------------
+
+/// Which per-echo reconstruction [`per_echo_offset_case`] runs.
+#[derive(Clone, Copy, PartialEq)]
+enum PerEchoMethod {
+    Pdf,
+    Ismv,
+    Lbv,
+    Tfi,
+}
+
+/// Per-echo QSM as QSMxT's `--qsm-per-echo` runs it (qsm-core `pipeline::per_echo`): each echo's
+/// ROMEO field (`run_field_mapping_per_echo`, phase / TE), then background removal with RTS, or
+/// TFI on the total field, with that echo's metadata (`ScanMetadata::echo`) and magnitude; then
+/// the mean of the echoes' raw maps over the voxels where all are defined. Each correction order
+/// in `orders` is the single-echo rule's setting: `bg_removal.offset_order` (3 when on) or
+/// `inversion.tfi.offset_order` (2 when on). With `multi_echo`, the usual 4-echo reconstruction
+/// (no correction) is run too, for reference.
+///
+/// Prints one `PEROFFSET:` row per method × echo × order: XSIM, then NRMSE (both demeaned in the
+/// simulation's mask, `common::xsim` and `common::nrmse_challenge`), against the true χ.
+fn per_echo_offset_case(method: PerEchoMethod, orders: &[usize], multi_echo: bool) {
+    let data = match TestData::load() {
+        Ok(d) => d,
+        Err(e) => return common::skip_for_missing_data(&format!("per_echo_offset: {e}")),
+    };
+    let n = data.mask.len();
+    let ne = data.phase_echoes.len();
+    let name = match method {
+        PerEchoMethod::Pdf => "PDF",
+        PerEchoMethod::Ismv => "iSMV",
+        PerEchoMethod::Lbv => "LBV",
+        PerEchoMethod::Tfi => "TFI",
+    };
+    println!("[INFO] dims {:?}, voxel {:?}, B0 {} T, TE {:?} s, mask {} voxels",
+        data.dims, data.voxel_size, data.field_strength, data.echo_times,
+        data.mask.iter().filter(|&&m| m != 0).count());
+    let meta = pipeline::ScanMetadata {
+        dims: data.dims,
+        voxel_size: data.voxel_size,
+        echo_times: data.echo_times.clone(),
+        field_strength: data.field_strength,
+        b0_direction: data.b0_dir,
+        slice_geometry: None,
+        affine: None,
+    };
+    let fm_config = pipeline::FieldMappingConfig::default();
+    let ph: Vec<&[f64]> = data.phase_echoes.iter().map(|p| p.as_slice()).collect();
+    let mg: Vec<&[f64]> = data.mag_echoes.iter().map(|m| m.as_slice()).collect();
+
+    // One reconstruction: (raw χ, the voxels it is defined on).
+    let reconstruct = |field: &[f64], mask: &[u8], meta: &pipeline::ScanMetadata, mag: &[f64], order: usize| -> (Vec<f64>, Vec<u8>) {
+        if method == PerEchoMethod::Tfi {
+            let mut inv = pipeline::InversionConfig { algorithm: pipeline::InversionAlgorithm::Tfi, ..Default::default() };
+            inv.tfi.offset_order = order;
+            let chi = pipeline::run_dipole_inversion(field, mask, meta, &inv, Some(mag), &mut |_, _| {}).expect("TFI");
+            (chi, mask.to_vec())
+        } else {
+            let algorithm = match method {
+                PerEchoMethod::Pdf => pipeline::BgRemovalAlgorithm::Pdf,
+                PerEchoMethod::Ismv => pipeline::BgRemovalAlgorithm::Ismv,
+                _ => pipeline::BgRemovalAlgorithm::Lbv,
+            };
+            let bg = pipeline::BgRemovalConfig { algorithm, offset_order: order, ..Default::default() };
+            let r = pipeline::run_bg_removal(field, mask, meta, &bg, Some(mag), &mut |_, _| {}).expect("background removal");
+            let inv = pipeline::InversionConfig::default(); // RTS
+            let chi = pipeline::run_dipole_inversion(&r.local_field_ppm, &r.eroded_mask, meta, &inv, None, &mut |_, _| {}).expect("RTS");
+            (chi, r.eroded_mask)
+        }
+    };
+    let score = |label: &str, order: usize, chi: &[f64], support: &[u8], elapsed: std::time::Duration| {
+        let x = common::xsim(chi, &data.chi, &data.mask, data.dims);
+        let (nrmse, _) = common::nrmse_challenge(chi, &data.chi, &data.mask);
+        let xs = common::xsim(chi, &data.chi, support, data.dims);
+        let (ns, _) = common::nrmse_challenge(chi, &data.chi, support);
+        let in_support = support.iter().filter(|&&m| m != 0).count();
+        println!("PEROFFSET: {name},{label},order {order},xsim {x:.4},nrmse {nrmse:.1}%,support xsim {xs:.4},support nrmse {ns:.1}%,support {in_support},{:.1}s",
+            elapsed.as_secs_f64());
+    };
+
+    let start = Instant::now();
+    let fields = pipeline::per_echo::run_field_mapping_per_echo(&ph, Some(&mg), &data.mask, &meta, &fm_config, &mut |_, _| {})
+        .expect("per-echo field mapping");
+    println!("[INFO] per-echo field maps in {:.1?}", start.elapsed());
+
+    for &order in orders {
+        let mut raws = Vec::with_capacity(ne);
+        let mut common_support = vec![1u8; n];
+        for (e, fm) in fields.iter().enumerate() {
+            let t = Instant::now();
+            let (chi, support) = reconstruct(&fm.b0_field_ppm, &fm.valid_mask, &meta.echo(e), &data.mag_echoes[e], order);
+            score(&format!("echo {} ({:.0} ms)", e + 1, data.echo_times[e] * 1e3), order, &chi, &support, t.elapsed());
+            for (c, &s) in common_support.iter_mut().zip(&support) {
+                *c &= u8::from(s != 0);
+            }
+            raws.push(chi);
+        }
+        let mut mean = pipeline::per_echo::mean_across_echoes(&raws);
+        for (m, &c) in mean.iter_mut().zip(&common_support) {
+            if c == 0 {
+                *m = 0.0;
+            }
+        }
+        score("mean of echoes", order, &mean, &common_support, start.elapsed());
+    }
+
+    if multi_echo {
+        let t = Instant::now();
+        let fm = pipeline::run_field_mapping(&ph, Some(&mg), &data.mask, &meta, &fm_config, &mut |_, _| {})
+            .expect("field mapping");
+        let mags = data.mag_echoes.concat();
+        let (chi, support) = reconstruct(&fm.b0_field_ppm, &fm.valid_mask, &meta, &mags, 0);
+        score("4 echoes combined", 0, &chi, &support, t.elapsed());
+    }
+}
+
+#[test]
+#[ignore]
+fn test_per_echo_offset_pdf() {
+    per_echo_offset_case(PerEchoMethod::Pdf, &[0, 3], true);
+}
+
+#[test]
+#[ignore]
+fn test_per_echo_offset_ismv() {
+    per_echo_offset_case(PerEchoMethod::Ismv, &[0, 3], true);
+}
+
+#[test]
+#[ignore]
+fn test_per_echo_offset_lbv() {
+    per_echo_offset_case(PerEchoMethod::Lbv, &[0, 3], true);
+}
+
+#[test]
+#[ignore]
+fn test_per_echo_offset_tfi_off() {
+    per_echo_offset_case(PerEchoMethod::Tfi, &[0], true);
+}
+
+#[test]
+#[ignore]
+fn test_per_echo_offset_tfi_on() {
+    per_echo_offset_case(PerEchoMethod::Tfi, &[2], false);
+}
