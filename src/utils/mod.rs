@@ -13,7 +13,6 @@
 //! - Surface curvature calculation
 //! - Vasculature mask generation
 //! - QSMART offset adjustment and utilities
-//! - SIMD-accelerated operations (optional, with `simd` feature)
 
 pub mod gradient;
 pub mod echo_time;
@@ -43,7 +42,6 @@ pub mod isotropic;
 pub mod b0_aligned;
 pub mod interp3;
 pub mod chisep_frame;
-pub mod simd_ops;
 pub mod r2star;
 pub mod epg;
 pub mod tukey_window;
@@ -82,7 +80,6 @@ pub use threshold::*;
 pub use mask::*;
 pub use phase_reliability::{ukb_phase_reliability, ukb_trim_mask, UkbPhaseReliability, UkbTrim, UKB_RELIABILITY_RADIUS_MM, UKB_TRIM_FIELD, UKB_TRIM_LOCAL};
 pub use morphology::*;
-pub use simd_ops::*;
 pub use r2star::*;
 pub use epg::*;
 pub use r2primenet::{

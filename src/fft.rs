@@ -192,30 +192,6 @@ impl Fft3dWorkspace {
         };
         transform_3d(data, self.nx, self.ny, self.nz, px, py, pz, &pass, threaded);
     }
-
-    /// Apply dipole convolution in-place: out = real(ifft(D * fft(x)))
-    /// Uses the provided complex buffer for the transform
-    #[inline]
-    pub fn apply_dipole_inplace(&mut self, x: &[f64], d_kernel: &[f64], out: &mut [f64], complex_buf: &mut [Complex64]) {
-        // Copy real to complex buffer
-        for (c, &r) in complex_buf.iter_mut().zip(x.iter()) {
-            *c = Complex64::new(r, 0.0);
-        }
-
-        self.fft3d(complex_buf);
-
-        // Multiply by kernel
-        for (c, &d) in complex_buf.iter_mut().zip(d_kernel.iter()) {
-            *c *= d;
-        }
-
-        self.ifft3d(complex_buf);
-
-        // Extract real part
-        for (o, c) in out.iter_mut().zip(complex_buf.iter()) {
-            *o = c.re;
-        }
-    }
 }
 
 /// Index into a 3D array stored in Fortran order (column-major)
@@ -302,55 +278,6 @@ impl Fft3dWorkspaceF32 {
         };
         let pass = Pass { scale: inverse.then_some(self.n_total as f32), post: None, load: None, support: full.clone(), needed: full };
         transform_3d(data, nx, ny, nz, px, py, pz, &pass, threaded);
-    }
-
-    /// Apply dipole convolution in-place: out = real(ifft(D * fft(x)))
-    ///
-    /// Any real kernel works (e.g. D² for D applied twice). The real-to-complex load is fused
-    /// into the forward transform's first pass and the kernel multiply into its last; every
-    /// value is computed with the same operations as the separate steps, so the output bits are
-    /// the same.
-    #[inline]
-    pub fn apply_dipole_inplace(&mut self, x: &[f32], d_kernel: &[f32], out: &mut [f32], complex_buf: &mut [Complex32]) {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        let full = [0..nx, 0..ny, 0..nz];
-        let load = |l: usize, row: &mut [Complex32]| {
-            for (c, &r) in row.iter_mut().zip(&x[l..]) {
-                *c = Complex32::new(r, 0.0);
-            }
-        };
-        let fwd = Pass { scale: None, post: Some(d_kernel), load: Some(&load), support: full.clone(), needed: full.clone() };
-        transform_3d(complex_buf, nx, ny, nz, &self.fft_x, &self.fft_y, &self.fft_z, &fwd, THREADED);
-        let inv = Pass { scale: Some(self.n_total as f32), post: None, load: None, support: full.clone(), needed: full };
-        transform_3d(complex_buf, nx, ny, nz, &self.ifft_x, &self.ifft_y, &self.ifft_z, &inv, THREADED);
-        #[cfg(feature = "parallel")]
-        out.par_iter_mut().zip(complex_buf.par_iter()).for_each(|(o, c)| *o = c.re);
-        #[cfg(not(feature = "parallel"))]
-        out.iter_mut().zip(complex_buf.iter()).for_each(|(o, c)| *o = c.re);
-    }
-
-    /// [`Self::apply_dipole_inplace`] as separate, unfused steps on this thread (the tests'
-    /// reference).
-    #[cfg(all(test, feature = "parallel"))]
-    fn apply_dipole_seq(&mut self, x: &[f32], d_kernel: &[f32], out: &mut [f32], complex_buf: &mut [Complex32]) {
-        // Copy real to complex buffer
-        for (c, &r) in complex_buf.iter_mut().zip(x.iter()) {
-            *c = Complex32::new(r, 0.0);
-        }
-
-        self.fft3d_seq(complex_buf);
-
-        // Multiply by kernel
-        for (c, &d) in complex_buf.iter_mut().zip(d_kernel.iter()) {
-            *c *= d;
-        }
-
-        self.ifft3d_seq(complex_buf);
-
-        // Extract real part
-        for (o, c) in out.iter_mut().zip(complex_buf.iter()) {
-            *o = c.re;
-        }
     }
 }
 
@@ -719,32 +646,6 @@ pub fn fftfreq(n: usize, d: f64) -> Vec<f64> {
     freq
 }
 
-/// Generate FFT frequency values (f32 version for WASM performance)
-/// Matches numpy.fft.fftfreq(n, d)
-pub fn fftfreq_f32(n: usize, d: f32) -> Vec<f32> {
-    let mut freq = vec![0.0f32; n];
-    let val = 1.0f32 / (n as f32 * d);
-
-    if n.is_multiple_of(2) {
-        // Even: [0, 1, ..., n/2-1, -n/2, ..., -1]
-        for i in 0..n / 2 {
-            freq[i] = (i as f32) * val;
-        }
-        for i in n / 2..n {
-            freq[i] = ((i as i64) - (n as i64)) as f32 * val;
-        }
-    } else {
-        // Odd: [0, 1, ..., (n-1)/2, -(n-1)/2, ..., -1]
-        for i in 0..=(n - 1) / 2 {
-            freq[i] = (i as f32) * val;
-        }
-        for i in n.div_ceil(2)..n {
-            freq[i] = ((i as i64) - (n as i64)) as f32 * val;
-        }
-    }
-    freq
-}
-
 /// 3D FFT shift: swap quadrants so zero-frequency is at center
 ///
 /// Returns a new array with the zero-frequency component shifted to the center.
@@ -769,61 +670,6 @@ pub fn fftshift(data: &[f64], nx: usize, ny: usize, nz: usize) -> Vec<f64> {
     }
 
     out
-}
-
-/// 3D inverse FFT shift: undo fftshift
-///
-/// Returns a new array with the zero-frequency component shifted back to the corner.
-/// Matches numpy.fft.ifftshift behavior for 3D data in Fortran order.
-pub fn ifftshift(data: &[f64], nx: usize, ny: usize, nz: usize) -> Vec<f64> {
-    let n_total = nx * ny * nz;
-    let mut out = vec![0.0; n_total];
-
-    let hx = nx.div_ceil(2);
-    let hy = ny.div_ceil(2);
-    let hz = nz.div_ceil(2);
-
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let si = (i + hx) % nx;
-                let sj = (j + hy) % ny;
-                let sk = (k + hz) % nz;
-                out[idx3d(si, sj, sk, nx, ny)] = data[idx3d(i, j, k, nx, ny)];
-            }
-        }
-    }
-
-    out
-}
-
-/// 3D FFT shift in-place: swap quadrants so zero-frequency is at center
-///
-/// Modifies the input array in place. Only works correctly for even-sized dimensions.
-pub fn fftshift_inplace(data: &mut [f64], nx: usize, ny: usize, nz: usize) {
-    let hx = nx / 2;
-    let hy = ny / 2;
-    let hz = nz / 2;
-
-    // For even dimensions, fftshift is its own inverse and can be done
-    // by swapping pairs of elements
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let si = (i + hx) % nx;
-                let sj = (j + hy) % ny;
-                let sk = (k + hz) % nz;
-
-                let idx_src = idx3d(i, j, k, nx, ny);
-                let idx_dst = idx3d(si, sj, sk, nx, ny);
-
-                // Only swap once (when src < dst)
-                if idx_src < idx_dst {
-                    data.swap(idx_src, idx_dst);
-                }
-            }
-        }
-    }
 }
 
 /// Wrap angle to [-π, π]
@@ -1037,52 +883,6 @@ mod tests {
         assert_eq!(shifted.len(), n);
     }
 
-    #[test]
-    fn test_ifftshift_roundtrip() {
-        let nx = 4;
-        let ny = 4;
-        let nz = 4;
-        let n = nx * ny * nz;
-
-        let data: Vec<f64> = (0..n).map(|i| (i as f64) * 0.1).collect();
-
-        // fftshift then ifftshift should be identity (for even dimensions)
-        let shifted = fftshift(&data, nx, ny, nz);
-        let unshifted = ifftshift(&shifted, nx, ny, nz);
-
-        for i in 0..n {
-            assert!(
-                (unshifted[i] - data[i]).abs() < 1e-12,
-                "ifftshift(fftshift(x)) != x at index {}: expected {}, got {}",
-                i, data[i], unshifted[i]
-            );
-        }
-    }
-
-    #[test]
-    fn test_fftshift_inplace() {
-        let nx = 4;
-        let ny = 4;
-        let nz = 4;
-        let n = nx * ny * nz;
-
-        let original: Vec<f64> = (0..n).map(|i| i as f64).collect();
-
-        // Compare in-place version with out-of-place version
-        let shifted_copy = fftshift(&original, nx, ny, nz);
-
-        let mut data = original.clone();
-        fftshift_inplace(&mut data, nx, ny, nz);
-
-        for i in 0..n {
-            assert!(
-                (data[i] - shifted_copy[i]).abs() < 1e-12,
-                "fftshift_inplace mismatch at index {}: expected {}, got {}",
-                i, shifted_copy[i], data[i]
-            );
-        }
-    }
-
     /// Verify parallel workspace FFT matches sequential.
     #[cfg(feature = "parallel")]
     #[test]
@@ -1140,7 +940,7 @@ mod tests {
         }
     }
 
-    /// The same for the f32 workspace, and for its fused `apply_dipole_inplace`.
+    /// The same for the f32 workspace.
     #[cfg(feature = "parallel")]
     #[test]
     fn test_workspace_f32_parallel_bitwise_equals_sequential() {
@@ -1159,14 +959,6 @@ mod tests {
             ws.ifft3d(&mut b);
             assert_eq!(a, b, "ifft {:?}", (nx, ny, nz));
 
-            let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.23).sin()).collect();
-            let k: Vec<f32> = (0..n).map(|i| (i as f32 * 0.11).cos()).collect();
-            let (mut oa, mut ob) = (vec![0.0f32; n], vec![0.0f32; n]);
-            let mut buf = vec![Complex32::new(f32::NAN, 1.0); n];
-            ws.apply_dipole_seq(&x, &k, &mut oa, &mut buf);
-            buf.fill(Complex32::new(f32::NAN, 1.0));
-            ws.apply_dipole_inplace(&x, &k, &mut ob, &mut buf);
-            assert_eq!(oa, ob, "apply_dipole {:?}", (nx, ny, nz));
         }
     }
 

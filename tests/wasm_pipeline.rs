@@ -1109,7 +1109,7 @@ fn dl_sep_chi_sepnet() {
 /// heap); run one at a time, so each starts from a fresh instance:
 ///
 /// ```text
-/// QSM_WEIGHTS_DIR=… cargo test --release --target wasm32-unknown-unknown --features "onnx simd" \
+/// QSM_WEIGHTS_DIR=… cargo test --release --target wasm32-unknown-unknown --features onnx \
 ///   --test wasm_pipeline -- --include-ignored --nocapture --exact browser_memory::hd_bet_low_memory
 /// ```
 ///

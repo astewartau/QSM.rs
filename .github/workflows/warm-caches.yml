@@ -56,6 +56,6 @@ jobs:
     uses: ./.github/workflows/unit-tests.yml
     with:
       warm_only: true
-      # One shard per wasm cache: `classical`, and `stages` for the onnx-simd cache the three
+      # One shard per wasm cache: `classical`, and `stages` for the onnx cache the three
       # deep-learning shards share.
       wasm_shards: '["classical","stages"]'

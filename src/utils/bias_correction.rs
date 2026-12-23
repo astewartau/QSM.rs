@@ -504,76 +504,6 @@ pub fn gaussian_smooth_3d(
     result
 }
 
-/// Simplified smoothing with explicit box sizes (for robustmask post-processing)
-pub fn gaussian_smooth_3d_boxsizes(
-    data: &[f64],
-    boxsizes: &[Vec<usize>],
-    nbox: usize,
-    grid: &Grid,
-) -> Vec<f64> {
-    let (nx, ny, nz) = grid.dims;
-    check_volume("gaussian_smooth_3d_boxsizes: data", data.len(), grid);
-    assert_eq!(
-        boxsizes.len(), 3,
-        "gaussian_smooth_3d_boxsizes: boxsizes needs one entry per axis, got {}",
-        boxsizes.len()
-    );
-    let mut result = data.to_vec();
-
-    // Apply box filters for each pass and dimension
-    for ibox in 0..nbox {
-        // X direction
-        if nx > 1 && ibox < boxsizes[0].len() {
-            let bsize = boxsizes[0][ibox];
-            if bsize >= 3 {
-                for k in 0..nz {
-                    for j in 0..ny {
-                        let mut line: Vec<f64> = (0..nx).map(|i| result[idx3d(i, j, k, nx, ny)]).collect();
-                        box_filter_line(&mut line, bsize);
-                        for i in 0..nx {
-                            result[idx3d(i, j, k, nx, ny)] = line[i];
-                        }
-                    }
-                }
-            }
-        }
-
-        // Y direction
-        if ny > 1 && ibox < boxsizes[1].len() {
-            let bsize = boxsizes[1][ibox];
-            if bsize >= 3 {
-                for k in 0..nz {
-                    for i in 0..nx {
-                        let mut line: Vec<f64> = (0..ny).map(|j| result[idx3d(i, j, k, nx, ny)]).collect();
-                        box_filter_line(&mut line, bsize);
-                        for j in 0..ny {
-                            result[idx3d(i, j, k, nx, ny)] = line[j];
-                        }
-                    }
-                }
-            }
-        }
-
-        // Z direction
-        if nz > 1 && ibox < boxsizes[2].len() {
-            let bsize = boxsizes[2][ibox];
-            if bsize >= 3 {
-                for j in 0..ny {
-                    for i in 0..nx {
-                        let mut line: Vec<f64> = (0..nz).map(|k| result[idx3d(i, j, k, nx, ny)]).collect();
-                        box_filter_line(&mut line, bsize);
-                        for k in 0..nz {
-                            result[idx3d(i, j, k, nx, ny)] = line[k];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    result
-}
-
 //=============================================================================
 // Robust Mask (matching MriResearchTools.jl)
 //=============================================================================
@@ -1398,49 +1328,6 @@ mod tests {
     }
 
     // =====================================================================
-    // Tests for gaussian_smooth_3d_boxsizes
-    // =====================================================================
-
-    #[test]
-    fn test_gaussian_smooth_3d_boxsizes_uniform() {
-        let n = 8;
-        let data = vec![3.0; n * n * n];
-        let boxsizes = vec![vec![3, 3], vec![3, 3], vec![3, 3]];
-        let result = gaussian_smooth_3d_boxsizes(&data, &boxsizes, 2, &grid(n, n, n));
-        assert_eq!(result.len(), n * n * n);
-        for &v in &result {
-            assert!(
-                (v - 3.0).abs() < 0.5,
-                "Uniform data should stay near 3.0, got {}",
-                v
-            );
-        }
-    }
-
-    #[test]
-    fn test_gaussian_smooth_3d_boxsizes_spike() {
-        let n = 10;
-        let n_total = n * n * n;
-        let mut data = vec![0.0; n_total];
-        // Place a spike at the center
-        let center = n / 2 + (n / 2) * n + (n / 2) * n * n;
-        data[center] = 100.0;
-        let boxsizes = vec![vec![5, 5], vec![5, 5], vec![5, 5]];
-        let result = gaussian_smooth_3d_boxsizes(&data, &boxsizes, 2, &grid(n, n, n));
-        assert_eq!(result.len(), n_total);
-        // Spike should be reduced
-        assert!(
-            result[center] < 100.0,
-            "Spike should be smoothed, got {}",
-            result[center]
-        );
-        // Sum should be approximately conserved (box filter is mean-preserving)
-        for &v in &result {
-            assert!(v.is_finite(), "All values should be finite");
-        }
-    }
-
-    // =====================================================================
     // Tests for robust_mask (more comprehensive)
     // =====================================================================
 
@@ -1726,14 +1613,6 @@ mod tests {
     #[should_panic(expected = "robust_mask: magnitude has 216 voxels but the grid is 8x8x8 (512 voxels)")]
     fn robust_mask_refuses_magnitude_not_matching_grid() {
         robust_mask(&vec![1.0; 6 * 6 * 6], &grid(8, 8, 8));
-    }
-
-    #[test]
-    #[should_panic(expected = "gaussian_smooth_3d_boxsizes: data has 216 voxels but the grid is 8x8x8 (512 voxels)")]
-    fn gaussian_smooth_3d_boxsizes_refuses_data_not_matching_grid() {
-        // This is the function that carried the reported panic (line 453).
-        let boxsizes = vec![vec![5], vec![5], vec![5]];
-        gaussian_smooth_3d_boxsizes(&vec![1.0; 6 * 6 * 6], &boxsizes, 1, &grid(8, 8, 8));
     }
 
     #[test]

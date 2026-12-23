@@ -38,57 +38,6 @@ pub fn build_neighbor_matrix(n_vertices: usize, faces: &[[usize; 3]], max_neighb
     (neighbor_matrix, neighbor_counts)
 }
 
-#[cfg(test)]
-/// Compute outward-pointing normals at each vertex
-pub fn compute_vertex_normals(vertices: &[[f64; 3]], faces: &[[usize; 3]]) -> Vec<[f64; 3]> {
-    let n_vertices = vertices.len();
-    let mut normals: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0]; n_vertices];
-
-    for &[i0, i1, i2] in faces {
-        let v0 = vertices[i0];
-        let v1 = vertices[i1];
-        let v2 = vertices[i2];
-
-        // Edge vectors
-        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-
-        // Face normal (cross product)
-        let face_normal = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
-
-        // Normalize
-        let norm = (face_normal[0].powi(2) + face_normal[1].powi(2) + face_normal[2].powi(2)).sqrt();
-        let face_normal = if norm > 1e-10 {
-            [face_normal[0] / norm, face_normal[1] / norm, face_normal[2] / norm]
-        } else {
-            [0.0, 0.0, 0.0]
-        };
-
-        // Accumulate at vertices
-        for &idx in &[i0, i1, i2] {
-            normals[idx][0] += face_normal[0];
-            normals[idx][1] += face_normal[1];
-            normals[idx][2] += face_normal[2];
-        }
-    }
-
-    // Normalize all vertex normals
-    for n in normals.iter_mut() {
-        let norm = (n[0].powi(2) + n[1].powi(2) + n[2].powi(2)).sqrt();
-        if norm > 1e-10 {
-            n[0] /= norm;
-            n[1] /= norm;
-            n[2] /= norm;
-        }
-    }
-
-    normals
-}
-
 /// bet2's `Mpoint::local_normal`: the sum of its triangles' `Triangle::normal()`,
 /// `(v2 − v0) × (v1 − v0)` (not normalised, so area-weighted), normalised.
 pub fn bet2_vertex_normals(vertices: &[[f64; 3]], faces: &[[usize; 3]]) -> Vec<[f64; 3]> {
@@ -230,11 +179,11 @@ pub fn self_intersection_heuristic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bet::icosphere::create_icosphere;
+    use crate::bet::icosphere::bet2_icosa;
 
     #[test]
     fn test_neighbor_matrix() {
-        let (vertices, faces) = create_icosphere(1);
+        let (vertices, faces) = bet2_icosa(2);
         let (neighbor_matrix, neighbor_counts) = build_neighbor_matrix(vertices.len(), &faces, 6);
 
         assert_eq!(neighbor_matrix.len(), vertices.len());
@@ -248,8 +197,8 @@ mod tests {
 
     #[test]
     fn test_vertex_normals() {
-        let (vertices, faces) = create_icosphere(1);
-        let normals = compute_vertex_normals(&vertices, &faces);
+        let (vertices, faces) = bet2_icosa(2);
+        let normals = bet2_vertex_normals(&vertices, &faces);
 
         assert_eq!(normals.len(), vertices.len());
 
@@ -267,7 +216,7 @@ mod tests {
     #[test]
     fn test_neighbor_matrix_symmetry() {
         // Neighbor relationships must be symmetric: if A neighbors B then B neighbors A
-        let (vertices, faces) = create_icosphere(2);
+        let (vertices, faces) = bet2_icosa(3);
         let n = vertices.len();
         let (neighbor_matrix, neighbor_counts) = build_neighbor_matrix(n, &faces, 6);
 
@@ -344,7 +293,7 @@ mod tests {
     #[test]
     fn test_compute_mean_edge_length_mm_icosphere() {
         // Icosphere with subdivision 2, scaled by radius 5.0
-        let (unit_verts, faces) = create_icosphere(2);
+        let (unit_verts, faces) = bet2_icosa(3);
         let radius = 5.0;
         let vertices_mm: Vec<[f64; 3]> = unit_verts
             .iter()
@@ -371,7 +320,7 @@ mod tests {
             [0, 1, 3],  // degenerate (collinear points)
         ];
 
-        let normals = compute_vertex_normals(&vertices, &faces);
+        let normals = bet2_vertex_normals(&vertices, &faces);
         assert_eq!(normals.len(), 4);
         // The valid triangle's normal contribution should still produce finite normals
         for n in &normals {
@@ -382,8 +331,8 @@ mod tests {
     #[test]
     fn test_vertex_normals_icosphere_subdivision_2() {
         // Higher subdivision level
-        let (vertices, faces) = create_icosphere(2);
-        let normals = compute_vertex_normals(&vertices, &faces);
+        let (vertices, faces) = bet2_icosa(3);
+        let normals = bet2_vertex_normals(&vertices, &faces);
 
         assert_eq!(normals.len(), vertices.len());
         for (v, n) in vertices.iter().zip(normals.iter()) {
@@ -417,7 +366,7 @@ mod tests {
     #[test]
     fn test_self_intersection_heuristic_no_intersection() {
         // An icosphere that hasn't changed should have very low score
-        let (vertices, faces) = create_icosphere(1);
+        let (vertices, faces) = bet2_icosa(2);
         let radius = 5.0;
         let scaled: Vec<[f64; 3]> = vertices
             .iter()
@@ -432,7 +381,7 @@ mod tests {
     #[test]
     fn test_self_intersection_heuristic_expanded_mesh() {
         // Slightly expand the mesh uniformly -- should not indicate self-intersection
-        let (vertices, faces) = create_icosphere(1);
+        let (vertices, faces) = bet2_icosa(2);
         let radius = 5.0;
         let original: Vec<[f64; 3]> = vertices
             .iter()
@@ -463,7 +412,7 @@ mod tests {
     #[test]
     fn test_self_intersection_heuristic_collapsed_mesh() {
         // Collapse all vertices to the center -- extreme folding
-        let (vertices, faces) = create_icosphere(1);
+        let (vertices, faces) = bet2_icosa(2);
         let radius = 5.0;
         let original: Vec<[f64; 3]> = vertices
             .iter()

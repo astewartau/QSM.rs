@@ -63,7 +63,6 @@
 //! ## Feature Flags
 //!
 //! - **`parallel`** — enables [Rayon](https://docs.rs/rayon)-based multi-threading for FFT and iterative solvers
-//! - **`simd`** — enables SIMD acceleration via the [`wide`](https://docs.rs/wide) crate
 //!
 //! ## Algorithms
 //!
@@ -174,7 +173,7 @@ pub mod fieldmap {
     pub use crate::utils::multi_echo::{
         phase_offset_removal, mcpc3ds_combine, calculate_b0_weighted, multi_echo_linear_fit,
         bipolar_correction, field_to_hz, nan_box_smooth_3d, nan_box_smooth_3d_phase, gaussian_box_sizes,
-        PhaseOffsetParams, PhaseOffsetRemoval, CoilCombinationResult, LinearFitParams, LinearFitResult, B0WeightType,
+        PhaseOffsetRemoval, CoilCombinationResult, LinearFitParams, LinearFitResult, B0WeightType,
         multi_echo_robust_fit, RobustFitParams, RobustFitResult, RobustLoss, EchoQuality,
         fit_ppm_complex, fit_ppm_complex_bipolar, fit_ppm_complex_noise, FitPpmComplexParams, FitPpmComplexResult,
         bipolar_signature, BipolarSignature, BIPOLAR_SIGNATURE_RAD_PER_CM,

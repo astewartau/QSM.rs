@@ -547,24 +547,6 @@ fn convolve_1d_direction_sigma(
     convolve_1d_direction(data, nx, ny, nz, &kernel, direction)
 }
 
-/// Simple SDF without curvature (faster, for testing)
-pub fn sdf_simple(
-    tfs: &[f64],
-    mask: &[f64],
-    grid: &Grid,
-    sigma1: f64,
-) -> Vec<f64> {
-    let vasc_only = vec![1.0f64; mask.len()];
-    let params = SdfParams {
-        sigma1,
-        sigma2: 0.0,
-        use_curvature: false,
-        ..Default::default()
-    };
-
-    sdf(tfs, mask, &vasc_only, grid, &params, |_, _| {})
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -623,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sdf_simple() {
+    fn test_sdf_constant_field() {
         // Simple test: constant field should give zero local field
         let n = 10;
         let n_total = n * n * n;
@@ -632,7 +614,8 @@ mod tests {
         let mask = vec![1.0f64; n_total];
         let grid = Grid::new(n, n, n, 1.0, 1.0, 1.0);
 
-        let lfs = sdf_simple(&tfs, &mask, &grid, 2.0);
+        let params = SdfParams { sigma1: 2.0, sigma2: 0.0, use_curvature: false, ..Default::default() };
+        let lfs = sdf(&tfs, &mask, &vec![1.0f64; n_total], &grid, &params, |_, _| {});
 
         // Local field should be near zero for constant total field
         let max_lfs = lfs.iter().fold(0.0f64, |a, &b| a.max(b.abs()));

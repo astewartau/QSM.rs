@@ -1,15 +1,13 @@
 //! The static table of known deep-learning QSM models.
 //!
 //! Weights are hosted externally and fetched on use (see [`super`]); nothing is
-//! vendored here. Entries marked [`WeightStatus::Pending`] are recognized
-//! targets whose ONNX weights are not yet converted and hosted — their `url`
-//! and `sha256` are filled in once the exported `.onnx` is uploaded (Hugging Face). Until then a host can still run them via bring-your-own-weights
-//! (`$QSM_MODEL_DIR`, or [`super::provide_weights`]).
+//! vendored here. A host can also supply them itself (`$QSM_MODEL_DIR`, or
+//! [`super::provide_weights`]).
 //!
-//! Editing checklist when a model goes from Pending → Available:
-//! 1. export/convert to ONNX, upload the file,
+//! Editing checklist when adding a model:
+//! 1. export/convert to ONNX, upload the file (Hugging Face),
 //! 2. set `url`, `sha256` (lowercase hex), `bytes`,
-//! 3. flip `status` to [`WeightStatus::Available`],
+//! 3. set `status` to [`WeightStatus::Available`],
 //! 4. confirm `inputs`/`outputs`/`size_divisor` match the exported graph.
 
 use super::{Framework, ModelSpec, ModelStage, NetworkMemory, WeightFile, WeightStatus};
@@ -688,30 +686,6 @@ mod tests {
             assert!(!m.files.is_empty(), "{} has no weight files", m.id);
         }
         assert!(find_model("does-not-exist").is_none());
-    }
-
-    #[test]
-    fn pending_models_are_not_available() {
-        // A Pending model is not runnable via download: it must lack a URL on at
-        // least one file (a known SHA-256 ahead of hosting is fine, e.g. BFRnet).
-        for m in MODELS.iter().filter(|m| m.status == WeightStatus::Pending) {
-            assert!(!m.is_available(), "{} is Pending but reports available", m.id);
-            assert!(
-                m.files.iter().any(|f| f.url.is_empty()),
-                "{} is Pending but every file has a url — flip status to Available",
-                m.id
-            );
-            // Any precomputed hash must still be a valid 64-char hex digest.
-            for f in m.files.iter().filter(|f| !f.sha256.is_empty()) {
-                assert_eq!(f.sha256.len(), 64, "{}/{} sha256 must be 64 hex chars", m.id, f.name);
-                assert!(
-                    f.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "{}/{} sha256 not hex",
-                    m.id,
-                    f.name
-                );
-            }
-        }
     }
 
     #[test]

@@ -127,4 +127,4 @@ pub use ir2qsm::{ir2qsm, ir2qsm_tiled};
 #[cfg(feature = "onnx")]
 pub use modl_qsm::{modl_qsm, modl_qsm_tiled, MODL_ALPHA, MODL_MEAN, MODL_STD};
 #[cfg(feature = "onnx")]
-pub use nextqsm::{nextqsm, nextqsm_padded, nextqsm_tiled, NEXTQSM_LAMBDAS};
+pub use nextqsm::{nextqsm, nextqsm_tiled, NEXTQSM_LAMBDAS};

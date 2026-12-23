@@ -64,16 +64,6 @@ impl UnionFind {
         (root as usize, acc)
     }
 
-    /// Number of elements in the set containing `i`.
-    // Part of the DSU surface rather than a current caller's need. Neither
-    // best-path nor PRELUDE asks for set sizes -- both let `union_with_delta`
-    // weigh the trees for them -- so the only callers are this module's tests.
-    #[allow(dead_code)]
-    pub(crate) fn set_size(&mut self, i: usize) -> usize {
-        let (root, _) = self.find(i);
-        self.size[root] as usize
-    }
-
     /// Join the sets of `a` and `b` under the constraint `v[b] - v[a] == delta`.
     ///
     /// Returns `false` (changing nothing) when the two are already joined — the
@@ -118,7 +108,6 @@ mod tests {
         let mut uf = UnionFind::new(4);
         for i in 0..4 {
             assert_eq!(uf.find(i), (i, 0));
-            assert_eq!(uf.set_size(i), 1);
         }
     }
 
@@ -135,7 +124,6 @@ mod tests {
             assert_eq!(r, root);
             assert_eq!(p - p0, i as i32, "element {i} should sit {i} above element 0");
         }
-        assert_eq!(uf.set_size(2), 5);
     }
 
     #[test]
@@ -180,7 +168,6 @@ mod tests {
         assert_eq!(p(&mut uf, 3) - p0, 16);
         assert_eq!(p(&mut uf, 4) - p0, 15);
         assert_eq!(p(&mut uf, 5) - p0, 14);
-        assert_eq!(uf.set_size(0), 6);
     }
 
     #[test]
@@ -191,7 +178,6 @@ mod tests {
         for i in 0..n - 1 {
             uf.union_with_delta(i, i + 1, 0);
         }
-        assert_eq!(uf.set_size(0), n);
         assert_eq!(uf.find(n - 1).1, 0);
     }
 }

@@ -60,8 +60,6 @@
 
 use crate::Grid;
 use super::icosphere::bet2_icosa;
-#[cfg(test)]
-use super::icosphere::create_icosphere;
 use super::mesh::{bet2_vertex_normals, build_neighbor_matrix, self_intersection_heuristic};
 
 /// Brain parameters struct (like FSL's bet_parameters)
@@ -1028,7 +1026,7 @@ mod tests {
     #[test]
     fn test_surface_to_mask_small_sphere() {
         // Create a small icosphere mesh centered in a 16x16x16 grid
-        let (unit_verts, faces) = create_icosphere(2);
+        let (unit_verts, faces) = bet2_icosa(3);
         let n = 16;
         let center = (n as f64) / 2.0;
         let radius = 5.0; // 5 voxel radius
@@ -1067,7 +1065,7 @@ mod tests {
 
     #[test]
     fn test_surface_to_mask_anisotropic_voxels() {
-        let (unit_verts, faces) = create_icosphere(1);
+        let (unit_verts, faces) = bet2_icosa(2);
         let n = 16;
         let voxel_size = [2.0, 2.0, 2.0];
         let center_mm = [(n as f64) * voxel_size[0] / 2.0,
@@ -1263,7 +1261,7 @@ mod tests {
         let voxel_size = [1.0, 1.0, 1.0];
         let bp = estimate_brain_parameters(&data, nx, ny, nz, &voxel_size);
 
-        let (unit_verts, faces) = create_icosphere(1);
+        let (unit_verts, faces) = bet2_icosa(2);
         let n_vertices = unit_verts.len();
         let initial_radius_mm = bp.radius * 0.5;
 
@@ -1314,7 +1312,7 @@ mod tests {
         let voxel_size = [1.0, 1.0, 1.0];
         let bp = estimate_brain_parameters(&data, nx, ny, nz, &voxel_size);
 
-        let (unit_verts, faces) = create_icosphere(1);
+        let (unit_verts, faces) = bet2_icosa(2);
         let n_vertices = unit_verts.len();
         let initial_radius_mm = bp.radius * 0.5;
 
@@ -1355,7 +1353,7 @@ mod tests {
         let voxel_size = [1.0, 1.0, 1.0];
         let bp = estimate_brain_parameters(&data, nx, ny, nz, &voxel_size);
 
-        let (unit_verts, faces) = create_icosphere(1);
+        let (unit_verts, faces) = bet2_icosa(2);
         let n_vertices = unit_verts.len();
         let initial_radius_mm = bp.radius * 0.5;
 
@@ -1392,7 +1390,7 @@ mod tests {
         let voxel_size = [1.0, 1.0, 1.0];
         let bp = estimate_brain_parameters(&data, nx, ny, nz, &voxel_size);
 
-        let (unit_verts, faces) = create_icosphere(1);
+        let (unit_verts, faces) = bet2_icosa(2);
         let n_vertices = unit_verts.len();
         let initial_radius_mm = bp.radius * 0.5;
 

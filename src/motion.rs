@@ -77,7 +77,6 @@
 //! # Some(()) }
 //! ```
 
-use crate::geometry::b0_direction_from_affine;
 use crate::registration::{register_rigid, RigidParams, RigidTransform};
 
 /// Which volume of the series the rest are aligned onto.
@@ -176,8 +175,9 @@ pub struct MotionParams {
     /// `chain: false` does anyway.
     pub chain_levels: usize,
     /// B0 direction in each volume's **own voxel frame**, in the convention
-    /// [`b0_direction_from_affine`] returns, when a sidecar declares it. `None` reads it off each
-    /// volume's affine, which is right whenever that affine is the scanner's own.
+    /// [`crate::geometry::b0_direction_from_affine`] returns, when a sidecar declares it. `None`
+    /// reads it off each volume's affine, which is right whenever that affine is the scanner's
+    /// own.
     ///
     /// One value for the series, not one per volume: a series is one prescription, so every
     /// volume was acquired with B0 in the same place relative to its own grid. What differs
@@ -729,13 +729,6 @@ pub fn correct_motion<T: AsRef<[f64]>>(
         coverage: motion.common_coverage()?,
         motion,
     })
-}
-
-/// B0 direction a volume's own affine implies, in its own voxel frame — re-exported shape of
-/// [`b0_direction_from_affine`] so a caller assembling [`MotionParams::declared_b0`] by hand can
-/// see the convention it has to match.
-pub fn implied_b0(affine: &[f64; 16]) -> (f64, f64, f64) {
-    b0_direction_from_affine(affine)
 }
 
 #[cfg(test)]
@@ -1678,17 +1671,6 @@ mod tests {
             correct_motion(&mags, &phas[..1], dims, &affine, None, &MotionParams::default())
                 .is_none(),
             "magnitude and phase counts must agree"
-        );
-    }
-
-    /// `implied_b0` is the convention `declared_b0` has to match, including on the anisotropic
-    /// voxels where reading it off the affine naively goes wrong.
-    #[test]
-    fn implied_b0_matches_the_affine_convention() {
-        let d = implied_b0(&identity_affine((0.8, 0.8, 3.0)));
-        assert!(
-            d.0.abs() < 1e-12 && d.1.abs() < 1e-12 && (d.2 - 1.0).abs() < 1e-12,
-            "axial acquisition should give voxel +z, got {d:?}"
         );
     }
 }

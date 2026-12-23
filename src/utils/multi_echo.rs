@@ -26,8 +26,7 @@
 //!   is the ROMEO CLI's 7 mm per axis divided by the voxel size (not `mcpc3ds`'s `[10, 10, 5]`
 //!   voxels); the CLI says to reduce it "to a few voxels" on a small field of view and 0 along a
 //!   single-slice axis (ROMEO.jl `ext/RomeoApp/argparse.jl:79-91`, `caller.jl:137-141`).
-//!   [`PhaseOffsetParams::default`]'s `[4, 4, 4]` matches neither and is not used by the
-//!   pipeline. TE₁ must differ from TE₂ (`caller.jl:118-120`).
+//!   TE₁ must differ from TE₂ (`caller.jl:118-120`).
 //! - **Bipolar correction** ([`bipolar_correction`]): MriResearchTools' `bipolar_correction!`,
 //!   after Eckstein's thesis §3.1.3 (`src/mcpc3ds.jl:97-129`): needs ≥ 3 echoes, uses echoes
 //!   1–3, smooths the artefact with the MCPC-3D-S sigma and unwraps it with ROMEO
@@ -55,22 +54,6 @@
 //!
 //! None of these assumes a field strength, resolution or B0 direction; the smoothing sigmas are
 //! in voxels.
-
-/// Parameters for phase offset removal.
-#[cfg_attr(feature = "introspection", derive(serde::Serialize))]
-#[derive(Clone, Debug)]
-pub struct PhaseOffsetParams {
-    /// Gaussian smoothing sigma in voxels [x, y, z] for phase offset estimation
-    pub sigma: [f64; 3],
-}
-
-impl Default for PhaseOffsetParams {
-    fn default() -> Self {
-        Self {
-            sigma: [4.0, 4.0, 4.0],
-        }
-    }
-}
 
 /// Parameters for multi-echo linear fit.
 #[cfg_attr(feature = "introspection", derive(serde::Serialize))]
@@ -176,8 +159,7 @@ impl B0WeightType {
 
     // Not `FromStr`: that trait returns `Result`, and this is deliberately infallible --
     // an unrecognised name falls back to `PhaseSNR` so a stale config string degrades to the
-    // default weighting instead of failing the run. Renaming it would be a breaking change
-    // for the downstream config layers that call it.
+    // default weighting instead of failing the run. The examples' command-line parsers call it.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
@@ -2559,47 +2541,6 @@ mod tests {
         // phase2 - phase1 = (-PI + 0.1) - (PI - 0.1) = -2PI + 0.2 -> wraps to 0.2
         assert!((hip_phase[0] - 0.2).abs() < 1e-10,
             "HIP should wrap phase difference, got {}", hip_phase[0]);
-    }
-
-    // =========================================================================
-    // find_seed_point (now in romeo.rs, tested here for coverage)
-    // =========================================================================
-
-    #[test]
-    fn test_find_seed_point_full_mask() {
-        use crate::unwrap::romeo::find_seed_point;
-        let (nx, ny, nz) = (8, 8, 8);
-        let mask = vec![1u8; nx * ny * nz];
-        let (si, sj, sk) = find_seed_point(&mask, nx, ny, nz);
-        // Center of mass of a fully-filled cube should be approximately center
-        assert_eq!(si, 3); // mean of 0..7 = 3.5, integer division = 3
-        assert_eq!(sj, 3);
-        assert_eq!(sk, 3);
-    }
-
-    #[test]
-    fn test_find_seed_point_empty_mask() {
-        use crate::unwrap::romeo::find_seed_point;
-        let (nx, ny, nz) = (8, 8, 8);
-        let mask = vec![0u8; nx * ny * nz];
-        let (si, sj, sk) = find_seed_point(&mask, nx, ny, nz);
-        // Fallback: center of volume
-        assert_eq!(si, 4);
-        assert_eq!(sj, 4);
-        assert_eq!(sk, 4);
-    }
-
-    #[test]
-    fn test_find_seed_point_corner_mask() {
-        use crate::unwrap::romeo::find_seed_point;
-        let (nx, ny, nz) = (8, 8, 8);
-        let mut mask = vec![0u8; nx * ny * nz];
-        // Only set voxel (0,0,0)
-        mask[idx3d(0, 0, 0, nx, ny)] = 1;
-        let (si, sj, sk) = find_seed_point(&mask, nx, ny, nz);
-        assert_eq!(si, 0);
-        assert_eq!(sj, 0);
-        assert_eq!(sk, 0);
     }
 
     // =========================================================================

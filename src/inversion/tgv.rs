@@ -583,69 +583,6 @@ fn insert_subvolume<T: Copy>(
     }
 }
 
-/// Compute dipole stencil (27-point spatial kernel)
-pub fn compute_dipole_stencil(
-    res: (f32, f32, f32),
-    b0_dir: (f32, f32, f32),
-) -> [[[f32; 3]; 3]; 3] {
-    let (dx, dy, dz) = res;
-    let (bx, by, bz) = b0_dir;
-
-    // Normalize B0 direction
-    let b_norm = (bx * bx + by * by + bz * bz).sqrt();
-    let bx = bx / b_norm;
-    let by = by / b_norm;
-    let bz = bz / b_norm;
-
-    let mut stencil = [[[0.0f32; 3]; 3]; 3];
-
-    let hx2 = 1.0 / (dx * dx);
-    let hy2 = 1.0 / (dy * dy);
-    let hz2 = 1.0 / (dz * dz);
-    let factor = 1.0 / 3.0;
-
-    // Center (i=1, j=1, k=1)
-    stencil[1][1][1] = -2.0 * (hx2 + hy2 + hz2) * factor
-                     + 2.0 * (bx * bx * hx2 + by * by * hy2 + bz * bz * hz2);
-
-    // X neighbors
-    stencil[0][1][1] = hx2 * factor - bx * bx * hx2;
-    stencil[2][1][1] = hx2 * factor - bx * bx * hx2;
-
-    // Y neighbors
-    stencil[1][0][1] = hy2 * factor - by * by * hy2;
-    stencil[1][2][1] = hy2 * factor - by * by * hy2;
-
-    // Z neighbors
-    stencil[1][1][0] = hz2 * factor - bz * bz * hz2;
-    stencil[1][1][2] = hz2 * factor - bz * bz * hz2;
-
-    // Cross terms for oblique B0
-    let hxy = 1.0 / (dx * dy);
-    let hxz = 1.0 / (dx * dz);
-    let hyz = 1.0 / (dy * dz);
-
-    let xy_factor = -bx * by * hxy;
-    stencil[0][0][1] = xy_factor;
-    stencil[2][2][1] = xy_factor;
-    stencil[0][2][1] = -xy_factor;
-    stencil[2][0][1] = -xy_factor;
-
-    let xz_factor = -bx * bz * hxz;
-    stencil[0][1][0] = xz_factor;
-    stencil[2][1][2] = xz_factor;
-    stencil[0][1][2] = -xz_factor;
-    stencil[2][1][0] = -xz_factor;
-
-    let yz_factor = -by * bz * hyz;
-    stencil[1][0][0] = yz_factor;
-    stencil[1][2][2] = yz_factor;
-    stencil[1][0][2] = -yz_factor;
-    stencil[1][2][0] = -yz_factor;
-
-    stencil
-}
-
 /// Compute SVD-fitted oblique 27-point dipole stencil via DST-based Poisson solves.
 ///
 /// Matches the Julia reference implementation from QuantitativeSusceptibilityMappingTGV.jl.
@@ -1772,21 +1709,6 @@ pub fn tgv_qsm(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_dipole_stencil() {
-        let stencil = compute_dipole_stencil((1.0, 1.0, 1.0), (0.0, 0.0, 1.0));
-
-        let mut sum = 0.0f32;
-        for k in 0..3 {
-            for j in 0..3 {
-                for i in 0..3 {
-                    sum += stencil[i][j][k];
-                }
-            }
-        }
-        assert!(sum.abs() < 1e-6, "Stencil sum should be ~0, got {}", sum);
-    }
 
     #[test]
     fn test_phase_laplacian() {
