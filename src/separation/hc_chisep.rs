@@ -6,21 +6,37 @@
 //! multi-compartment interference pattern (Wharton & Bowtell hollow-cylinder
 //! model) rather than requiring DTI.
 //!
-//! The pipeline (headline mode) is:
-//! 1. **Dr+ self-calibration** — the paramagnetic relaxivity is estimated from the
-//!    5th percentile of `R2'/χ_total` over confidently-paramagnetic voxels,
-//!    falling back to the field-scaled empirical `137·B0/3` Hz/ppm.
-//! 2. **Closed-form two-source solve** — `χ+ = R2'/Dr+`, `χ− = χ+ − χ_total`
-//!    (Ridani convention: no diamagnetic relaxivity outside myelinated WM),
-//!    clamped to keep χ+ ≥ 0, |χ−| ≥ 0. This is the non-WM branch.
-//! 3. **WM-likeness (beat) weighting** — a soft weight `w` from a hollow-cylinder
+//! The port follows QSM-CI's `algorithms/hc-chisep-qsmci/recon.py` at `db79def` (2026-09-14,
+//! "declare Dr+/Dr- and gate the WM branch on protocol adequacy"; unchanged to 1330f51), in its
+//! default `HCCHISEP_MODE=headline`. The pipeline is:
+//! 1. **Relaxivities** (`recon.py:467-492`). Dr+ is the field-scaled empirical
+//!    `137·B0/3` Hz/ppm (Shin et al. 2021) unless self-calibration is asked for
+//!    ([`HcChisepParams::self_calibrate_dr_pos`], the reference's `HCCHISEP_DRP=auto`): the 5th
+//!    percentile of `R2'/χ_total` over mask voxels with `χ_total > 0.02` ppm, used only when more
+//!    than 5000 voxels qualify and the result lies within 0.3–3× the published value. Dr− is
+//!    Dr+ (the co-located Shin convention) or 0 (the Ridani convention,
+//!    [`HcChisepDrNeg::Zero`], the reference's `HCCHISEP_DRN=0`).
+//! 2. **Closed-form two-source solve** (`recon.py:494-498, 553-557`). From
+//!    `R2' = Dr+·χ+ + Dr−·|χ−|` and `χ_total = χ+ − |χ−|`:
+//!    `χ+ = max((R2' + Dr−·χ_total)/(Dr+ + Dr−), 0)`, `|χ−| = χ+ − χ_total`; where that gives
+//!    |χ−| < 0, χ+ = max(χ_total, 0). Dr− = 0 gives χ+ = R2'/Dr+; Dr− = Dr+ gives the mean of
+//!    R2'/Dr+ and χ_total. This is the non-WM branch.
+//! 3. **Protocol gate** (`recon.py:273-299, 570-579`). The WM branch runs only if the echo train
+//!    can resolve the myelin-water pool: `TE_max − TE_min ≥ 3·T2_M` and `TE_max ≥ 3.5·T2_M`
+//!    (30 and 35 ms for `T2_M` = 10 ms). Otherwise the closed form is the result everywhere. The
+//!    reference measured this on its chisep-mc phantom (a simulated beat), decimating the echo
+//!    train: WM-vs-single-compartment separability AUC 0.57 at an 18 ms span, 0.58 at 24, 0.63
+//!    at 30 and 0.72–0.77 at 36 (`recon.py:273-279`). Its `HCCHISEP_FORCE_WM=1`, which skips the
+//!    gate, is a diagnostic and is not ported.
+//! 4. **WM-likeness (beat) weighting** — a soft weight `w` from a hollow-cylinder
 //!    vs mono-exponential model-selection test on the magnitude decay, gated by
 //!    χ_total sign. Voxels whose magnitude shows the multi-compartment "beat" and
-//!    are diamagnetic-leaning get `w → 1`.
-//! 4. **θ + MWF grid fit** — for supported voxels, fibre angle θ and myelin-water
+//!    are diamagnetic-leaning get `w → 1`. If fewer than 1 % of mask voxels have `w > 0.5`,
+//!    the closed form is the result everywhere.
+//! 5. **θ + MWF grid fit** — for supported voxels, fibre angle θ and myelin-water
 //!    fraction (MWF) are found by an R2'-anchored grid search over the hollow-
 //!    cylinder magnitude library, then spatially regularised.
-//! 5. **Separation** — in WM, |χ−| = K_χ·MWF (myelin-content ↔ MWF anchor,
+//! 6. **Separation** — in WM, |χ−| = K_χ·MWF (myelin-content ↔ MWF anchor,
 //!    0.038 ppm ↔ MWF 0.12), χ+ = χ_total + |χ−| shrunk toward a self-calibrated
 //!    median; the two branches are blended by `w`.
 //!
@@ -31,25 +47,34 @@
 //! seconds, B0 in Tesla — and outputs follow the χ-separation sign convention
 //! (χ+ ≥ 0, χ− ≤ 0, χ_total = χ+ + χ−).
 //!
+//! # Defaults
+//!
+//! The defaults are the reference's: fixed Dr+ = 137·B0/3, Dr− = Dr+, and the protocol gate.
+//! `recon.py`'s header (lines 19-23) and `algorithm.yml` (`drp`, `drn`) give the reasons.
+//! Self-calibration recovers the generator's constant on a noiseless phantom whose R2' is exact,
+//! but with an estimated R2' it spans 241–755 Hz/ppm on one dataset. With Dr− = 0, χ+ is read
+//! from R2' alone; with Dr− = Dr+ it averages R2'/Dr+ and χ_total, which the reference measured
+//! on its chisep-mc phantom as worse with the true R2' (mean MSPE 2.69 vs 0.78 for Dr− = 0) but
+//! better once R2' is estimated (1.94 vs 8.54) and when Dr+ is mis-specified. Self-calibration
+//! and Dr− = 0 are options, as in the reference.
+//!
+//! # Agreement with the reference
+//!
+//! `tests/hc_chisep_qsmci_parity.rs` compares this port with the reference container's own
+//! output (`tests/data/hc_chisep_qsmci_small.py`) on a 24×24×12 synthetic case at 7 T with a
+//! white-matter slab, at the defaults, `HCCHISEP_DRN=0`, `HCCHISEP_DRP=auto`, both, and an echo
+//! train below the gate. The closed form agrees to float32 rounding (NRMSE 4e-8 χ+, 1e-7 |χ−|).
+//! With the white-matter branch, NRMSE is 5–7e-4 (χ+) and 1.1–1.5e-3 (|χ−|), at most 2.2e-4
+//! ppm in a voxel: the reference works in float32 (inputs, filters and the grid search's matrix
+//! product) and this port in f64. The same `recon.py` switched to float64 agrees with this port
+//! to NRMSE 3e-8.
+//!
 //! # Reference pipeline
 //!
 //! There is no published paper. The reference is the QSM-CI submission
 //! (`algorithms/hc-chisep-qsmci/recon.py` and `algorithm.yml` in QSMxT/QSM-CI), which runs in
 //! QSM-CI's isolated χ-separation stage on a provided χ_total, R2' and multi-echo magnitude.
 //! That stage prescribes no masking, unwrapping, background removal or QSM method.
-//!
-//! **This port predates a change to the reference.** QSM-CI `db79def` (2026-09-14, "declare
-//! Dr+/Dr- and gate the WM branch on protocol adequacy") changed the reference in three ways that
-//! this module does not yet follow:
-//! - Dr+ defaults to the fixed `137·B0/3` Hz/ppm. Self-calibration is now opt-in
-//!   (`HCCHISEP_DRP=auto`), because on noiseless phantoms the 5th-percentile estimator returns
-//!   the generator's constant exactly, and with an estimated R2' it spans 241–755 Hz/ppm. Here
-//!   (stage 1 above) self-calibration is always on.
-//! - Dr− defaults to Dr+, with closed form `χ+ = (R2' + Dr−·χ_total)/(Dr+ + Dr−)`. The Ridani
-//!   convention used here (Dr− = 0, stage 2) is now the opt-in `HCCHISEP_DRN=0`.
-//! - The WM branch runs only when the echo train can resolve a multi-compartment signature,
-//!   `TE_max − TE_min ≥ 30 ms` and `TE_max ≥ 35 ms` (`recon.py`, `SPAN_MIN_T2M`). Otherwise the
-//!   method reduces to the closed form. This port has no such gate.
 //!
 //! Reference:
 //! Wharton, S. & Bowtell, R. (2012). "Fiber orientation-dependent white matter
@@ -94,6 +119,12 @@ const LAM: f64 = 0.7;
 const NCONV_SIGMA: f64 = 1.5;
 const W_SUPPORT: f64 = 0.02;
 const NO_BEAT_FRAC: f64 = 0.01;
+/// Required `TE_max − TE_min` for the WM branch, in myelin-water T2 units (30 ms);
+/// `recon.py:280` `SPAN_MIN_T2M`.
+const SPAN_MIN_T2M: f64 = 3.0;
+/// Required `TE_max` for the WM branch, in myelin-water T2 units (35 ms); `recon.py:281`
+/// `TEMAX_MIN_T2M`.
+const TEMAX_MIN_T2M: f64 = 3.5;
 
 /// `K_χ`: ppm of |χ−| per unit MWF (= CHI_NEG_REF / MWF_REF).
 const K_CHI: f64 = CHI_NEG_REF / MWF_REF;
@@ -102,17 +133,45 @@ const K_CHI: f64 = CHI_NEG_REF / MWF_REF;
 const NT: usize = 61; // 0 .. 90 step 1.5
 const NM: usize = 45; // 0.03 .. 0.25 step 0.005
 
+/// Dr−, the diamagnetic relaxivity of the closed-form branch (module docs, stage 1).
+#[cfg_attr(feature = "introspection", derive(serde::Serialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HcChisepDrNeg {
+    /// Dr− = Dr+, the co-located convention of Shin et al. 2021: the closed form averages
+    /// R2'/Dr+ and χ_total. The reference's default (`HCCHISEP_DRN=drp`, `recon.py:490-491`).
+    SameAsDrPos,
+    /// Dr− = 0, the Ridani convention: all R2' outside white matter is paramagnetic, so
+    /// χ+ = R2'/Dr+. The reference's `HCCHISEP_DRN=0`.
+    Zero,
+}
+
 /// Parameters for [`hc_chisep`].
 #[cfg_attr(feature = "introspection", derive(serde::Serialize))]
 #[derive(Clone, Debug)]
 pub struct HcChisepParams {
-    /// Main field strength in Tesla.
+    /// Main field strength in tesla. Default 7.0, the reference's fallback when `params.json`
+    /// has no `B0` (`recon.py:450`); the pipeline sets it from the scan.
     pub b0: f64,
-    /// Spin-echo echo times in **seconds** (empty = no SE evidence used).
+    /// Spin-echo echo times in seconds (empty = no SE evidence used). Default empty; the
+    /// reference reads `se_TE` from `params.json` and uses it only with `se_magnitude.nii.gz`
+    /// (`recon.py:452, 580-581`).
     pub se_echo_times: Vec<f64>,
-    /// Paramagnetic relaxivity at 3 T in Hz/ppm. Defaults to [`DR_SHIN_2021`].
+    /// Paramagnetic relaxivity Dr+ at 3 T in Hz/ppm, scaled by `b0/3`. Default
+    /// [`DR_SHIN_2021`] (137), the reference's `137.0 * B0 / 3.0` (`recon.py:468`). With
+    /// [`self_calibrate_dr_pos`](Self::self_calibrate_dr_pos) it is the fallback and the centre
+    /// of the plausibility range.
     pub dr_pos_3t: f64,
-    /// R2' bin width (Hz) for the anchored grid search (reference default 0.25).
+    /// Estimate Dr+ from the data instead of using `dr_pos_3t·b0/3`: the 5th percentile of
+    /// `R2'/χ_total` over mask voxels with `χ_total > 0.02` ppm, if more than 5000 qualify and it
+    /// lies within 0.3–3× `dr_pos_3t·b0/3`, else `dr_pos_3t·b0/3`. Default `false`, the
+    /// reference's default; `true` is its `HCCHISEP_DRP=auto` (`recon.py:469-481`).
+    pub self_calibrate_dr_pos: bool,
+    /// Diamagnetic relaxivity Dr− of the closed form. Default
+    /// [`HcChisepDrNeg::SameAsDrPos`], the reference's `HCCHISEP_DRN` default `drp`
+    /// (`recon.py:490-491`).
+    pub dr_neg: HcChisepDrNeg,
+    /// R2' bin width in Hz for the anchored grid search. Default 0.25, the reference's
+    /// `AnchoredFitter.fit` default `bin_hz=0.25` (`recon.py:209`).
     pub bin_hz: f64,
 }
 
@@ -122,6 +181,8 @@ impl Default for HcChisepParams {
             b0: 7.0,
             se_echo_times: Vec::new(),
             dr_pos_3t: DR_SHIN_2021,
+            self_calibrate_dr_pos: false,
+            dr_neg: HcChisepDrNeg::SameAsDrPos,
             bin_hz: 0.25,
         }
     }
@@ -189,9 +250,9 @@ pub fn hc_chisep(
         p(*s, n_stages);
     };
 
-    // --- Stage 1: Dr+ self-calibration ---------------------------------------
+    // --- Stage 1: relaxivities (recon.py:467-492) -----------------------------
     let dr_default = params.dr_pos_3t * b0 / 3.0;
-    let dr_pos = {
+    let dr_pos = if params.self_calibrate_dr_pos {
         let ratios: Vec<f64> = (0..n)
             .filter(|&i| mask[i] != 0 && chi_total[i] > 0.02)
             .map(|i| r2prime[i] / chi_total[i])
@@ -206,17 +267,23 @@ pub fn hc_chisep(
         } else {
             dr_default
         }
+    } else {
+        dr_default
+    };
+    let dr_neg = match params.dr_neg {
+        HcChisepDrNeg::SameAsDrPos => dr_pos,
+        HcChisepDrNeg::Zero => 0.0,
     };
     tick(&mut stage, &mut progress);
 
     // --- Stage 2: closed-form two-source solve (non-WM branch) ---------------
-    // cf_pos = clip(R2'/Dr+, 0), cf_neg = clip(cf_pos - χ_total, 0) with the
-    // χ_total-consistency fix where the pair is inconsistent. cf_neg is a
-    // positive magnitude here.
+    // recon.py:498 and 553-557: cf_pos = clip((R2' + Dr-·χ_total)/(Dr+ + Dr-), 0),
+    // cf_neg = clip(cf_pos - χ_total, 0) with the χ_total-consistency fix where the pair is
+    // inconsistent. cf_neg is a positive magnitude here.
     let mut cf_pos = vec![0.0_f64; n];
     let mut cf_neg = vec![0.0_f64; n];
     for i in 0..n {
-        let p = (r2prime[i] / dr_pos).max(0.0);
+        let p = ((r2prime[i] + dr_neg * chi_total[i]) / (dr_pos + dr_neg)).max(0.0);
         let neg = p - chi_total[i];
         if neg < 0.0 {
             cf_pos[i] = chi_total[i].max(0.0);
@@ -226,6 +293,12 @@ pub fn hc_chisep(
         cf_neg[i] = (cf_pos[i] - chi_total[i]).max(0.0);
     }
     tick(&mut stage, &mut progress);
+
+    // --- Stage 3: protocol gate (recon.py:570-579) --------------------------
+    // An echo train that cannot resolve the myelin-water pool gets the closed form everywhere.
+    if !protocol_supports_beat(echo_times) {
+        return finish(&cf_pos, &cf_neg, mask, n);
+    }
 
     // Build the anchored fitter (hollow-cylinder magnitude library).
     let fitter = AnchoredFitter::new(echo_times, b0, &params.se_echo_times);
@@ -239,7 +312,7 @@ pub fn hc_chisep(
     }
     let rho_b: Vec<f64> = bii.iter().map(|&i| r2prime[i]).collect();
 
-    // --- Stage 3: WM-likeness (beat) weighting -------------------------------
+    // --- Stage 4: WM-likeness (beat) weighting -------------------------------
     // For each classification smoothing scale, fit the HC library and compare its
     // SSE to a mono-exponential fit; take the elementwise-best log-ratio.
     let maskf: Vec<f64> = mask.iter().map(|&m| m as f64).collect();
@@ -308,7 +381,7 @@ pub fn hc_chisep(
         return finish(&cf_pos, &cf_neg, mask, n);
     }
 
-    // --- Stage 4: θ + MWF grid fit on supported voxels -----------------------
+    // --- Stage 5: θ + MWF grid fit on supported voxels -----------------------
     let sii: Vec<usize> = bii.iter().cloned().filter(|&i| w[i] > W_SUPPORT).collect();
     let rho_s: Vec<f64> = sii.iter().map(|&i| r2prime[i]).collect();
 
@@ -364,7 +437,7 @@ pub fn hc_chisep(
     let mw_reg: Vec<f64> = (0..n).map(|i| mw_num[i] / mw_den[i].max(1e-3)).collect();
     tick(&mut stage, &mut progress);
 
-    // --- Stage 5: separation + blend -----------------------------------------
+    // --- Stage 6: separation + blend -----------------------------------------
     let route: Vec<f64> = (0..n).map(|i| chi_total[i] + K_CHI * mw_reg[i]).collect();
     let conf: Vec<usize> = (0..n).filter(|&i| w[i] > 0.5).collect();
     let c0 = if conf.len() > 100 {
@@ -390,6 +463,15 @@ pub fn hc_chisep(
     }
     tick(&mut stage, &mut progress);
     (chi_pos, chi_neg, chi_out)
+}
+
+/// Whether the echo train (seconds) can resolve the multi-compartment signature the WM branch
+/// reads (`recon.py:284-299`, `protocol_supports_beat`): `TE_max − TE_min ≥ 3·T2_M` and
+/// `TE_max ≥ 3.5·T2_M`. See the module docs, stage 3.
+fn protocol_supports_beat(echo_times: &[f64]) -> bool {
+    let te_max = echo_times.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let te_min = echo_times.iter().cloned().fold(f64::INFINITY, f64::min);
+    !(te_max - te_min < SPAN_MIN_T2M * T2_M || te_max < TEMAX_MIN_T2M * T2_M)
 }
 
 /// Emit the closed-form branch as the final result (χ+ ≥ 0, χ− ≤ 0 signed).
@@ -561,7 +643,8 @@ impl AnchoredFitter {
         use std::collections::HashMap;
         let mut groups: HashMap<i64, Vec<usize>> = HashMap::new();
         for (v, &r) in rho.iter().enumerate() {
-            let b = (r.clamp(0.0, 200.0) / bin_hz).round() as i64;
+            // recon.py:216 uses np.round, which rounds halves to even.
+            let b = (r.clamp(0.0, 200.0) / bin_hz).round_ties_even() as i64;
             groups.entry(b).or_default().push(v);
         }
 
@@ -593,7 +676,8 @@ impl AnchoredFitter {
                     let sig = &sig_n[v * e..v * e + e];
                     let se_row = sse_se.as_ref().map(|s| &s[v * NM..v * NM + NM]);
                     let pin_row = theta_pin.map(|tp| {
-                        ((tp[v] / 1.5).round() as isize).clamp(0, NT as isize - 1) as usize
+                        // recon.py:237: np.round (halves to even).
+                        ((tp[v] / 1.5).round_ties_even() as isize).clamp(0, NT as isize - 1) as usize
                     });
 
                     let (mut best_score, mut best_l) = (f64::NEG_INFINITY, 0usize);
@@ -1002,18 +1086,25 @@ mod tests {
         (chi, r2p, mag, se, mask)
     }
 
-    /// Full pipeline (with SE evidence): WM slab triggers the beat branch (stages
-    /// 3-5), GM uses the closed form; exercises Dr+ self-calibration on a >5000
-    /// paramagnetic-voxel pool.
+    /// Echo times spanning 32 ms up to 36 ms: the protocol gate lets the WM branch run.
+    const LONG_TES: [f64; 5] = [0.004, 0.012, 0.020, 0.028, 0.036];
+
+    /// Full pipeline (with SE evidence, Dr+ self-calibrated on a >5000 paramagnetic-voxel
+    /// pool): WM slab triggers the beat branch, GM uses the closed form.
     #[test]
     fn hc_chisep_end_to_end_wm_and_gm() {
-        let tes = [0.004, 0.012, 0.020, 0.028];
+        let tes = LONG_TES;
         let se_tes = [0.01, 0.03, 0.05, 0.07];
         let dims = (20, 20, 20);
         let n = dims.0 * dims.1 * dims.2;
         let (chi, r2p, mag, se, mask) = synth_phantom(dims, 6, 7.0, &tes, &se_tes);
         let grid = Grid::new(dims.0, dims.1, dims.2, 1.0, 1.0, 1.0);
-        let params = HcChisepParams { b0: 7.0, se_echo_times: se_tes.to_vec(), ..Default::default() };
+        let params = HcChisepParams {
+            b0: 7.0,
+            se_echo_times: se_tes.to_vec(),
+            self_calibrate_dr_pos: true,
+            ..Default::default()
+        };
 
         let mut stages = 0;
         let (pos, neg, tot) = hc_chisep(
@@ -1035,7 +1126,7 @@ mod tests {
     /// closed-form branch is returned for every voxel.
     #[test]
     fn hc_chisep_no_beat_falls_back_to_closed_form() {
-        let tes = [0.004, 0.012, 0.020, 0.028];
+        let tes = LONG_TES;
         let dims = (10, 10, 10);
         let n = dims.0 * dims.1 * dims.2;
         let (chi, r2p, mag, _se, mask) = synth_phantom(dims, 0, 7.0, &tes, &[]);
@@ -1044,11 +1135,87 @@ mod tests {
 
         let (pos, neg, _tot) =
             hc_chisep(&chi, &r2p, &mag, &tes, None, &mask, &grid, &params, |_, _| {});
-        // Closed form on this phantom: χ+ = R2'/Dr+ = 0.05, χ− = 0.
+        // Closed form on this phantom (R2' = Dr+·χ_total): χ+ = (R2' + Dr+·χ)/(2·Dr+) = 0.05,
+        // χ− = 0.
         for i in 0..n {
             assert!((pos[i] - 0.05).abs() < 1e-6, "closed-form χ+ at {i}: {}", pos[i]);
             assert!(neg[i].abs() < 1e-9, "closed-form χ− at {i}: {}", neg[i]);
         }
+    }
+
+    /// A WM slab whose echo train is too short for the gate (24 ms span, 28 ms max) gets the
+    /// closed form everywhere: the run stops after stage 2, and the WM voxels hold the closed
+    /// form's values.
+    #[test]
+    fn short_echo_train_skips_the_wm_branch() {
+        let tes = [0.004, 0.012, 0.020, 0.028];
+        let dims = (12, 12, 12);
+        let (chi, r2p, mag, _se, mask) = synth_phantom(dims, 6, 7.0, &tes, &[]);
+        let grid = Grid::new(dims.0, dims.1, dims.2, 1.0, 1.0, 1.0);
+        let params = HcChisepParams { b0: 7.0, ..Default::default() };
+        let mut stages = 0;
+        let (pos, neg, _tot) =
+            hc_chisep(&chi, &r2p, &mag, &tes, None, &mask, &grid, &params, |i, _| stages = i);
+        assert_eq!(stages, 2, "stopped after the closed form");
+        let dr = 137.0 * 7.0 / 3.0;
+        for i in 0..chi.len() {
+            let p = ((r2p[i] + dr * chi[i]) / (2.0 * dr)).max(0.0);
+            let p = if p < chi[i] { chi[i].max(0.0) } else { p };
+            assert!((pos[i] - p).abs() < 1e-12, "χ+ at {i}: {} vs {p}", pos[i]);
+            assert!((neg[i] + (p - chi[i]).max(0.0)).abs() < 1e-12, "χ− at {i}");
+        }
+    }
+
+    #[test]
+    fn protocol_gate_needs_a_30_ms_span_and_a_35_ms_last_echo() {
+        assert!(protocol_supports_beat(&[0.004, 0.020, 0.036]));
+        // 29 ms span, 36 ms last echo.
+        assert!(!protocol_supports_beat(&[0.007, 0.020, 0.036]));
+        // 31 ms span, 34 ms last echo.
+        assert!(!protocol_supports_beat(&[0.003, 0.020, 0.034]));
+        assert!(!protocol_supports_beat(&[0.040]));
+    }
+
+    /// The closed form at both Dr− choices on one voxel with χ+ = 0.06, |χ−| = 0.02 and
+    /// R2' = Dr·(χ+ + |χ−|): Dr− = Dr+ recovers the sources; Dr− = 0 reads χ+ = R2'/Dr+ = 0.08.
+    #[test]
+    fn closed_form_follows_the_dr_neg_choice() {
+        let tes = [0.004, 0.012];
+        let dr = 137.0 * 3.0 / 3.0;
+        let chi = vec![0.04; 8];
+        let r2p = vec![dr * 0.08; 8];
+        let mag = vec![1.0; 16];
+        let mask = vec![1u8; 8];
+        let grid = Grid::new(2, 2, 2, 1.0, 1.0, 1.0);
+        for (dr_neg, want_pos) in [(HcChisepDrNeg::SameAsDrPos, 0.06), (HcChisepDrNeg::Zero, 0.08)] {
+            let params = HcChisepParams { b0: 3.0, dr_neg, ..Default::default() };
+            let (pos, neg, _) = hc_chisep(&chi, &r2p, &mag, &tes, None, &mask, &grid, &params, |_, _| {});
+            assert!((pos[0] - want_pos).abs() < 1e-12, "{dr_neg:?}: χ+ {}", pos[0]);
+            assert!((neg[0] + want_pos - 0.04).abs() < 1e-12, "{dr_neg:?}: χ− {}", neg[0]);
+        }
+    }
+
+    /// Self-calibration takes the 5th percentile of R2'/χ_total when more than 5000 voxels
+    /// have χ_total > 0.02 ppm and it is plausible; without the option Dr+ is 137·B0/3.
+    #[test]
+    fn self_calibration_reads_dr_pos_from_the_data() {
+        let tes = [0.004, 0.012];
+        let dims = (18, 18, 18);
+        let n = dims.0 * dims.1 * dims.2;
+        let dr_true = 200.0;
+        // χ+ only (|χ−| = 0), so the Dr− = Dr+ closed form gives R2'/(2·Dr+) + χ/2.
+        let chi = vec![0.05; n];
+        let r2p = vec![dr_true * 0.05; n];
+        let mag = vec![1.0; 2 * n];
+        let mask = vec![1u8; n];
+        let grid = Grid::new(dims.0, dims.1, dims.2, 1.0, 1.0, 1.0);
+        let run = |self_calibrate_dr_pos| {
+            let params = HcChisepParams { b0: 3.0, self_calibrate_dr_pos, ..Default::default() };
+            hc_chisep(&chi, &r2p, &mag, &tes, None, &mask, &grid, &params, |_, _| {}).0[0]
+        };
+        assert!((run(true) - 0.05).abs() < 1e-12, "self-calibrated: χ+ {}", run(true));
+        let fixed = (dr_true * 0.05 / 137.0 + 0.05) / 2.0;
+        assert!((run(false) - fixed).abs() < 1e-12, "fixed: χ+ {} vs {fixed}", run(false));
     }
 
     /// Empty mask returns all zeros via the early exit.

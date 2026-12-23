@@ -17,9 +17,9 @@
 //! - `Decompose` takes a QSM per echo ([`SeparationInputs::qsm_per_echo`]), as its authors
 //!   do (a STAR-QSM per echo); producing those is the caller's.
 //! - The analytic methods' D_r is calibrated at 3 T only. `ChiSepMedi` and `ChiSepIlsqr` default
-//!   to the χ-separation toolbox's `137·(B0/2.9)` (from the authors' code). `WaveSep` keeps
-//!   137 Hz/ppm at every field, while `R2starQsm` and `HcChisep` scale theirs by B0/3;
-//!   those choices do not come from the authors.
+//!   to the χ-separation toolbox's `137·(B0/2.9)` (from the authors' code), and `HcChisep` to
+//!   `137·B0/3` (from its reference, QSM-CI's `recon.py`). `WaveSep` keeps 137 Hz/ppm at every
+//!   field, while `R2starQsm` scales its by B0/3; those choices do not come from the authors.
 //! - `ChiSepNet` runs the authors' route by default ([`ChiSepNetRoute::Toolbox`](crate::separation::ChiSepNetRoute)):
 //!   its own QSMnetME QSM (so [`SeparationInputs::qsm`] is not read), R2′ from a measured map or
 //!   R2PRIMEnet on R2*, in the 3 T, 1 mm training frame.
