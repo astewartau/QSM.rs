@@ -41,7 +41,10 @@
 //!    fetches the files itself and hands them over, and the same dispatchers run.
 //! 2. `$QSM_MODEL_DIR/<file>` — an explicit directory of local weight files
 //!    (bring-your-own-weights; also how gated models like χ-sepnet are supplied). Native only.
-//! 3. The on-disk cache ([`cache_dir`]). Native only.
+//!    A file here is used as it is, even when its SHA-256 is not the registry's (a retrained or
+//!    converted model); a line on stderr then names the file and both hashes.
+//! 3. The on-disk cache ([`cache_dir`]). Native only. With the `download` feature, a cached
+//!    file whose SHA-256 is not the registry's is damaged or stale and is downloaded again.
 //! 4. Download from [`WeightFile::url`] into the cache (`download` feature). Native only.
 //!
 //! On `wasm32-unknown-unknown` steps 2–4 are not compiled; a file that was not provided is an
@@ -554,11 +557,8 @@ pub fn cache_path(file: &WeightFile) -> PathBuf {
 /// can supply bring-your-own-weights for pending or gated models.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn resolve_local(file: &WeightFile) -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("QSM_MODEL_DIR") {
-        let p = PathBuf::from(dir).join(file.name);
-        if p.is_file() {
-            return Some(p);
-        }
+    if let Some(p) = model_dir_path(file) {
+        return Some(p);
     }
     let p = cache_path(file);
     if p.is_file() {
@@ -566,6 +566,13 @@ pub fn resolve_local(file: &WeightFile) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// `$QSM_MODEL_DIR/<file>`, if the variable is set and the file exists. Native only.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn model_dir_path(file: &WeightFile) -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("QSM_MODEL_DIR")?).join(file.name);
+    p.is_file().then_some(p)
 }
 
 /// The bytes of a model's primary (first) weight file.
@@ -846,12 +853,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A corrupt local copy (wrong SHA-256) must not be loaded: it is re-fetched, or, with no
+    /// A corrupt cached copy (wrong SHA-256) must not be loaded: it is re-fetched, or, with no
     /// URL to fetch from, refused. Before, a truncated cache entry was read as-is and failed at
     /// model load.
     #[cfg(feature = "download")]
     #[test]
-    fn corrupt_local_weights_are_not_loaded() {
+    fn corrupt_cached_weights_are_not_loaded() {
         let _g = lock();
         let dir = std::env::temp_dir().join(format!("qsm-corrupt-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -859,17 +866,50 @@ mod tests {
         let good = b"the real weights";
         let sha = Box::leak(sha256_hex(good).into_boxed_str());
         let file = WeightFile { name, url: "", sha256: sha, bytes: good.len() as u64 };
-        let old = std::env::var_os("QSM_MODEL_DIR");
-        std::env::set_var("QSM_MODEL_DIR", &dir);
+        let (old_dir, old_cache) = (std::env::var_os("QSM_MODEL_DIR"), std::env::var_os("QSM_MODEL_CACHE"));
+        std::env::remove_var("QSM_MODEL_DIR");
+        std::env::set_var("QSM_MODEL_CACHE", &dir);
 
         std::fs::write(dir.join(name), b"the real wei").unwrap(); // truncated
         assert!(host_weight_bytes("corrupt-test", &file).is_err());
         std::fs::write(dir.join(name), good).unwrap();
         assert_eq!(&*host_weight_bytes("corrupt-test", &file).unwrap(), good);
 
-        match old {
-            Some(v) => std::env::set_var("QSM_MODEL_DIR", v),
-            None => std::env::remove_var("QSM_MODEL_DIR"),
+        for (var, old) in [("QSM_MODEL_DIR", old_dir), ("QSM_MODEL_CACHE", old_cache)] {
+            match old {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file the user puts in `$QSM_MODEL_DIR` is used even when its hash is not the
+    /// registry's (bring-your-own-weights), and the cache is not consulted.
+    #[cfg(feature = "download")]
+    #[test]
+    fn model_dir_weights_are_used_whatever_their_hash() {
+        let _g = lock();
+        let dir = std::env::temp_dir().join(format!("qsm-byo-test-{}", std::process::id()));
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let name = "byo-test.onnx";
+        let official = b"the registry's weights";
+        let sha = Box::leak(sha256_hex(official).into_boxed_str());
+        let file = WeightFile { name, url: "", sha256: sha, bytes: official.len() as u64 };
+        let (old_dir, old_cache) = (std::env::var_os("QSM_MODEL_DIR"), std::env::var_os("QSM_MODEL_CACHE"));
+        std::env::set_var("QSM_MODEL_DIR", &dir);
+        std::env::set_var("QSM_MODEL_CACHE", &cache);
+
+        std::fs::write(cache.join(name), official).unwrap();
+        std::fs::write(dir.join(name), b"retrained weights").unwrap();
+        assert_eq!(&*host_weight_bytes("byo-test", &file).unwrap(), b"retrained weights");
+
+        for (var, old) in [("QSM_MODEL_DIR", old_dir), ("QSM_MODEL_CACHE", old_cache)] {
+            match old {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
