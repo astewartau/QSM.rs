@@ -83,7 +83,24 @@
 //! The PDF column is the alternative this replaces: a cubic fitted to PDF's local field (300
 //! iterations) and subtracted from the total field before TFI. Solving the offset inside TFI
 //! needs no second algorithm and did better on both single echoes. On a field with no φ0 it
-//! costs 0.003 XSIM at order 2. Order 2 is what the `tfi.single-echo-offset` rule proposes.
+//! costs 0.003 XSIM at order 2. Order 2 is what the `tfi.single-echo-offset` rule proposes,
+//! wherever each susceptibility map comes from one echo's field: a single-echo scan, or a QSM per
+//! echo ([`QsmPipelineConfig::qsm_per_echo`](crate::pipeline::config::QsmPipelineConfig::qsm_per_echo))
+//! at any echo count.
+//!
+//! A QSM per echo makes each echo's field as phase / TE with no offset removal, so every echo
+//! keeps its φ0. Measured on the same head (2026-12-23), each echo's ROMEO field as the per-echo
+//! path makes it, then TFI with `offset_order` 0 and 2; XSIM, then NRMSE, as above. The mean of
+//! the echoes' maps is the per-echo reconstruction's result; the last column is one QSM from all
+//! four echoes combined, for comparison:
+//!
+//! | echo 1 | echo 2 | echo 3 | echo 4 | mean of the echoes | 4-echo QSM |
+//! |---|---|---|---|---|---|
+//! | 0.040, 558 % → 0.115, 225 % | 0.132, 196 % → 0.250, 101 % | 0.188, 131 % → 0.303, 85 % | 0.224, 108 % → 0.322, 81 % | 0.107, 240 % → 0.219, 114 % | 0.365, 75 % |
+//!
+//! The term raised XSIM on every echo and on the mean. Echoes 1 and 2 repeat the single-echo
+//! rows above. Limits: one noiseless simulated head, and only order 2 against none. (QSM.rs#535,
+//! a measuring test not merged, at 49a75db.)
 //!
 //! # Reference pipeline
 //! From Liu et al. 2017 (Methods, in-vivo experiments); not stated above:
@@ -124,7 +141,8 @@
 //!
 //! The facts above that a configuration can depart from are published as rules in
 //! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `tfi.mask-bet`, `tfi.te-spacing`,
-//! `tfi.single-echo-offset` (with one echo, `offset_order` at least 2; from the measurements above).
+//! `tfi.single-echo-offset` (with one echo per susceptibility map, `offset_order` at least 2; from
+//! the measurements above).
 
 use num_complex::Complex64;
 use crate::fft::Fft3dWorkspace;

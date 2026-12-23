@@ -272,6 +272,10 @@ pub enum Fact {
     FieldStrength,
     /// Number of echoes.
     EchoCount,
+    /// Number of echoes each susceptibility map is reconstructed from: one for a per-echo
+    /// reconstruction ([`QsmPipelineConfig::qsm_per_echo`]), which runs every stage on one echo at
+    /// a time, and [`Fact::EchoCount`] otherwise. Known once the echo count is.
+    EchoesPerQsm,
     /// Smallest voxel edge, mm.
     MinVoxelSize,
     /// Largest voxel edge, mm.
@@ -522,6 +526,9 @@ impl ScanFacts {
         match fact {
             Fact::FieldStrength => self.field_strength.map(Current::Number),
             Fact::EchoCount => self.echo_count.map(|n| Current::Number(n as f64)),
+            Fact::EchoesPerQsm => self
+                .echo_count
+                .map(|n| Current::Number(if input.pipeline.qsm_per_echo { 1.0 } else { n as f64 })),
             Fact::MinVoxelSize => vs(f64::min).map(Current::Number),
             Fact::MaxVoxelSize => vs(f64::max).map(Current::Number),
             Fact::Target => Some(Current::Choice(self.target.id())),
@@ -1143,6 +1150,9 @@ const fn not_manufacturer(values: &'static [Value]) -> Condition {
 }
 const ON_WASM: Condition = C::Fact { fact: Fact::Target, is: Test::OneOf { values: &[Choice("wasm")] } };
 const MULTI_ECHO: Condition = fact_at_least(Fact::EchoCount, 2.0);
+/// Each susceptibility map comes from one echo's field: a single-echo scan, or a per-echo
+/// reconstruction at any echo count (`Fact::EchoesPerQsm`).
+const ONE_ECHO_PER_QSM: Condition = fact_at_most(Fact::EchoesPerQsm, 1.0);
 const UNEVEN_ECHOES: Condition = C::Fact { fact: Fact::UnevenEchoSpacing, is: Test::OneOf { values: &[Bool(true)] } };
 /// B0 oblique to the voxel grid, by `PDF.m`'s test (`Fact::ObliqueB0`).
 const OBLIQUE_B0: Condition = C::Fact { fact: Fact::ObliqueB0, is: Test::OneOf { values: &[Bool(true)] } };
@@ -1308,9 +1318,9 @@ const LAPLACIAN: &[Value] = &[Choice("laplacian")];
 /// travelling-head scans with the fixed kernel (#436) it was as reproducible as ROMEO (median
 /// |slope − 1| 2.8 % against 3.3 %); revisit with the full re-run.
 const RIM_SENSITIVE_BFR: &[Value] = &[Choice("pdf"), Choice("lbv")];
-/// Background removal that removes only a harmonic background and keeps the brain's edge, so a
-/// single echo's non-harmonic phase offset stays in its local field (`bgremove.single-echo-offset`;
-/// BgRemovalConfig::offset_order). SHARP-type methods suppress it with their SMV high-pass.
+/// Background removal that removes only a harmonic background and keeps the brain's edge, so the
+/// non-harmonic phase offset of a field from one echo stays in its local field
+/// (`bgremove.single-echo-offset`; BgRemovalConfig::offset_order). SHARP-type methods suppress it with their SMV high-pass.
 const OFFSET_KEEPING_BFR: &[Value] = &[Choice("pdf"), Choice("ismv"), Choice("lbv")];
 const ROMEO: &[Value] = &[Choice("romeo")];
 const ROMEO_OR_LAPLACIAN: &[Value] = &[Choice("romeo"), Choice("laplacian")];
@@ -1792,21 +1802,24 @@ pub static RULES: &[Rule] = &[
         "Laplacian unwrapping without phase-offset removal leaves part of each echo's offset in the field, which PDF and LBV keep. On the simulated head this more than halved the susceptibility map's similarity to the truth",
         "QSM.rs#439 (QSM-CI simulated head and harmonization travelling heads, v11); QSM.rs \
          pipeline::field_mapping docs (Phase offsets and Laplacian unwrapping)"),
-    // A single-echo field keeps the echo's initial phase, which PDF, iSMV and LBV leave in the
-    // local field.
+    // A field from one echo (a single-echo scan, or each echo of a per-echo QSM) keeps the echo's
+    // initial phase, which PDF, iSMV and LBV leave in the local field. Per-echo QSM: decided
+    // 2026-12-24, measured 2026-12-23 (BgRemovalConfig::offset_order docs).
     Rule {
         id: "bgremove.single-echo-offset",
-        when: &[bg(OFFSET_KEEPING_BFR), fact_at_most(Fact::EchoCount, 1.0)],
+        when: &[bg(OFFSET_KEEPING_BFR), ONE_ECHO_PER_QSM],
         setting: "bg_removal.offset_order",
         expect: Test::Range { min: Some(3.0), max: None },
         default: Number(3.0),
         unit: Unit::None,
         strength: Strength::Recommended,
         basis: Basis::Measured,
-        reason: "A single echo's field keeps the echo's initial phase, which PDF, iSMV and LBV leave \
-                 in the local field and the inversion turns into a smooth bright or dark centre in χ. \
-                 Removing a cubic from the local field took most of it out on the simulated head, \
-                 where one echo's XSIM rose from 0.11–0.14 to 0.18–0.29",
+        reason: "A field from one echo (a single-echo scan, or each echo of a QSM per echo) keeps the \
+                 echo's initial phase, which PDF, iSMV and LBV leave in the local field and the \
+                 inversion turns into a smooth bright or dark centre in χ. Removing a cubic from the \
+                 local field took most of it out on the simulated head, where the second echo's XSIM \
+                 rose from 0.11–0.14 to 0.18–0.29, and the mean of four per-echo maps' from 0.09–0.11 \
+                 to 0.16–0.26",
         source: "QSM.rs BgRemovalConfig::offset_order docs",
     },
     // The complex fit runs no offset removal; with bipolar correction on it is MEDI's bipolar fit.
@@ -2390,19 +2403,23 @@ pub static RULES: &[Rule] = &[
     reference("tfi.te-spacing", &[inv(&[Choice("tfi")]), MULTI_ECHO], "inversion.tfi.te", &[Choice("spacing")],
         "TFI converts the field to phase at the echo spacing, as MEDI does",
         "MEDI toolbox 2024.11.26 MEDI_L1.m:202 (QSM.rs TfiParams::te, #276)"),
-    // A single-echo field keeps the echo's initial phase, which TFI otherwise takes for χ.
+    // A field from one echo (a single-echo scan, or each echo of a per-echo QSM) keeps the echo's
+    // initial phase, which TFI otherwise takes for χ. Per-echo QSM: decided 2026-12-24, measured
+    // 2026-12-23 (tfi module docs, Phase-offset term).
     Rule {
         id: "tfi.single-echo-offset",
-        when: &[inv(&[Choice("tfi")]), fact_at_most(Fact::EchoCount, 1.0)],
+        when: &[inv(&[Choice("tfi")]), ONE_ECHO_PER_QSM],
         setting: "inversion.tfi.offset_order",
         expect: Test::Range { min: Some(2.0), max: None },
         default: Number(2.0),
         unit: Unit::None,
         strength: Strength::Recommended,
         basis: Basis::Measured,
-        reason: "A single echo's field keeps the echo's initial phase, which TFI turns into a smooth \
-                 bright or dark centre in χ. Fitting a polynomial offset with χ removed it on the \
-                 simulated head, where one echo's XSIM went from 0.132 to 0.251",
+        reason: "A field from one echo (a single-echo scan, or each echo of a QSM per echo) keeps the \
+                 echo's initial phase, which TFI turns into a smooth bright or dark centre in χ. \
+                 Fitting a polynomial offset with χ removed it on the simulated head, where the second \
+                 echo's XSIM went from 0.132 to 0.251, and the mean of four per-echo maps' from 0.107 \
+                 to 0.219",
         source: "QSM.rs TfiParams::offset_order docs (module docs, Phase-offset term)",
     },
     reference("heidi.te-last", &[HEIDI_ON, MULTI_ECHO], "inversion.heidi.te", &[Choice("last")],
@@ -2709,6 +2726,49 @@ mod tests {
         assert!(fired(&case).is_empty());
     }
 
+    /// The single-echo phase-offset rules fire wherever each susceptibility map comes from one
+    /// echo's field: a single-echo scan, or a QSM per echo at any echo count. Not on one QSM from
+    /// several echoes, not before the echo count is known, not with V-SHARP, and not once the
+    /// order is set.
+    #[test]
+    fn single_echo_offset_rules_cover_a_qsm_per_echo() {
+        use BgRemovalAlgorithm as B;
+        let ids = ["bgremove.single-echo-offset", "tfi.single-echo-offset"];
+        for id in ids {
+            let rule = RULES.iter().find(|r| r.id == id).unwrap();
+            assert_eq!((rule.strength, rule.basis), (Strength::Recommended, Basis::Measured), "{id}");
+            assert!(rule.needs_scan(), "{id}");
+        }
+        let fired = |set: &dyn Fn(&mut Case), echoes: Option<usize>, per_echo: bool| -> Vec<&'static str> {
+            let mut case = Case::new(|c| set(c));
+            case.facts.echo_count = echoes;
+            case.cfg.qsm_per_echo = per_echo;
+            case.ids().into_iter().filter(|r| ids.contains(r)).collect()
+        };
+        let tfi = |c: &mut Case| inversion(InversionAlgorithm::Tfi)(c);
+        for (set, id) in [
+            (&(|c: &mut Case| background(B::Pdf)(c)) as &dyn Fn(&mut Case), ids[0]),
+            (&|c: &mut Case| background(B::Ismv)(c), ids[0]),
+            (&|c: &mut Case| background(B::Lbv)(c), ids[0]),
+            (&tfi, ids[1]),
+        ] {
+            assert_eq!(fired(set, Some(1), false), [id], "one echo");
+            assert_eq!(fired(set, Some(1), true), [id], "one echo, per echo");
+            for n in [2, 4, 8] {
+                assert_eq!(fired(set, Some(n), true), [id], "{n} echoes, per echo");
+                assert!(fired(set, Some(n), false).is_empty(), "{n} echoes combined");
+            }
+            assert!(fired(set, None, true).is_empty(), "echo count unknown");
+        }
+        assert!(fired(&|c: &mut Case| background(B::Vsharp)(c), Some(4), true).is_empty(), "V-SHARP");
+        let mut set = Case::new(|c| { background(B::Pdf)(c); c.cfg.qsm_per_echo = true });
+        set.cfg.bg_removal.offset_order = 3;
+        assert!(!set.ids().contains(&ids[0]));
+        let mut set = Case::new(|c| { tfi(c); c.cfg.qsm_per_echo = true });
+        set.cfg.inversion.tfi.offset_order = 2;
+        assert!(!set.ids().contains(&ids[1]));
+    }
+
     /// With HEIDI on, every inversion but LSQR gets a `heidi.*` finding that offers LSQR (the
     /// authors' seed): at least as the authors' setting, more strongly for the regularised and
     /// the total-field methods.
@@ -2860,6 +2920,7 @@ mod tests {
                 c.facts.echo_count = Some(2);
             })),
             ("bgremove.single-echo-offset", Case::new(|c| { background(B::Ismv)(c); c.facts.echo_count = Some(1) })),
+            ("bgremove.single-echo-offset", Case::new(|c| { background(B::Pdf)(c); c.cfg.qsm_per_echo = true })),
             ("laplacian.non-eroding-bfr", Case::new(|c| {
                 background(B::Lbv)(c);
                 c.cfg.field_mapping.unwrapping_algorithm = UnwrappingAlgorithm::Laplacian;
@@ -2974,6 +3035,7 @@ mod tests {
             ("medi.te-spacing", Case::new(|c| { inversion(I::Medi)(c); c.cfg.inversion.medi.te = crate::EchoTime::First })),
             ("tfi.te-spacing", Case::new(|c| { inversion(I::Tfi)(c); c.cfg.inversion.tfi.te = crate::EchoTime::Last })),
             ("tfi.single-echo-offset", Case::new(|c| { inversion(I::Tfi)(c); c.facts.echo_count = Some(1) })),
+            ("tfi.single-echo-offset", Case::new(|c| { inversion(I::Tfi)(c); c.cfg.qsm_per_echo = true })),
             ("heidi.te-last", Case::new(|c| {
                 inversion(I::Lsqr)(c);
                 c.cfg.inversion.apply_heidi = true;

@@ -1113,8 +1113,26 @@ pub struct BgRemovalConfig {
     /// On one echo it roughly doubles XSIM. On a field with no φ0 it costs 0.007 to 0.023 XSIM:
     /// iSMV and LBV leave a low-order residual of their own, and the fit also takes out the
     /// lowest-order part of the brain's own field. That trade-off is why it is off by default and
-    /// proposed only for single-echo field maps: the `bgremove.single-echo-offset` rule proposes
-    /// order 3 with one echo and PDF, iSMV or LBV. Lower orders were not measured here.
+    /// proposed only where each susceptibility map comes from one echo's field: the
+    /// `bgremove.single-echo-offset` rule proposes order 3 with PDF, iSMV or LBV on a single-echo
+    /// scan, or on a QSM per echo ([`QsmPipelineConfig::qsm_per_echo`]) at any echo count. Lower
+    /// orders were not measured here.
+    ///
+    /// A QSM per echo makes each echo's field as phase / TE with no offset removal, so every echo
+    /// keeps its φ0. Measured on the same head (2026-12-23), each echo's ROMEO field as the
+    /// per-echo path makes it, then the method and RTS, without and with order 3; χ XSIM, then
+    /// NRMSE, as above. The mean of the echoes' maps is the per-echo reconstruction's result; the
+    /// last column is one QSM from all four echoes combined, for comparison:
+    ///
+    /// | method | echo 1 | echo 2 | echo 3 | echo 4 | mean of the echoes | 4-echo QSM |
+    /// |---|---|---|---|---|---|---|
+    /// | PDF | 0.044, 443 % → 0.069, 279 % | 0.136, 181 % → 0.180, 142 % | 0.179, 152 % → 0.223, 137 % | 0.198, 158 % → 0.231, 151 % | 0.113, 210 % → 0.156, 154 % | 0.310, 102 % |
+    /// | iSMV | 0.034, 321 % → 0.130, 103 % | 0.114, 130 % → 0.209, 87 % | 0.159, 100 % → 0.219, 83 % | 0.180, 94 % → 0.214, 86 % | 0.093, 151 % → 0.199, 86 % | 0.251, 81 % |
+    /// | LBV | 0.043, 413 % → 0.172, 118 % | 0.138, 156 % → 0.285, 86 % | 0.166, 120 % → 0.266, 89 % | 0.157, 128 % → 0.222, 110 % | 0.110, 189 % → 0.256, 89 % | 0.297, 84 % |
+    ///
+    /// The correction raised XSIM on every echo and on the mean, for every method. Echoes 1 and 2
+    /// repeat the single-echo measurement above. Limits: one noiseless simulated head, and only
+    /// order 3 against none. (QSM.rs#535, a measuring test not merged, at 49a75db.)
     pub offset_order: usize,
     /// BFRnet on an isotropic grid at the finest voxel size when the scan's voxels are
     /// anisotropic, and back ([`run_on_network_grid`](crate::utils::run_on_network_grid)). On by default: a
