@@ -91,6 +91,11 @@
 //!   ([`crate::region_grow::grow_region_unwrap_full`]). Before, the default single-seed path
 //!   seeded at the mask's centre of mass ([`find_seed_point`], no longer used here), which could
 //!   change the global 2π offset and the growth order.
+//! - **Best-path weights and region merging** (`bestpath`, `merge_regions`, `correct_regions`,
+//!   all off by default) follow ROMEO.jl's bins, with two deviations where ROMEO.jl slips: each
+//!   best-path edge gets its own voxels' reliability ([`calculate_weights_bestpath`]), and a merged
+//!   region always joins its neighbour's label (`merge_regions_post`). Without `merge_regions`,
+//!   `correct_regions` still corrects each region ([`RomeoParams::correct_regions`]).
 //! - **Resolution, field strength, orientation.** Nothing in ROMEO depends on them: the weights
 //!   use phase differences between 6-connected neighbours and echo-time ratios only.
 //!
@@ -244,7 +249,10 @@ pub struct RomeoParams {
     pub max_seeds: u8,
     /// Merge neighboring regions after unwrapping (default: false).
     pub merge_regions: bool,
-    /// Correct each region's median to nearest 0 by adding n·2π (default: false).
+    /// Correct each region's median to nearest 0 by adding n·2π (default: false). With
+    /// `merge_regions` it corrects the regions left after merging, as ROMEO.jl does. Without it,
+    /// it corrects each seed's region on its own; ROMEO.jl does nothing then (it needs both
+    /// options, `src/algorithm.jl:48`, 08776d4).
     pub correct_regions: bool,
     /// Additional phase tolerance beyond π for neighbor differences.
     /// Range \[0, π\]. (default: 0.0)
@@ -640,8 +648,19 @@ fn percentile_95(mag: &[f64], mask: &[u8]) -> f64 {
 /// Calculate BestPath edge weights.
 ///
 /// Uses second-order phase differences across all neighbor directions
-/// (Abdul-Rahman, https://doi.org/10.1364/AO.46.006623).
-/// Matches ROMEO.jl `calculateweights_bestpath`.
+/// (Abdul-Rahman, https://doi.org/10.1364/AO.46.006623), as ROMEO.jl's
+/// `calculateweights_bestpath` (`src/weights.jl:150-185`, 08776d4): `R = 1/D` per voxel (`D = 0`
+/// gives `R = ∞`), an edge's `w = R[i] + R[i+n]`, binned as `clamp(round((1 − w/10)·255), 1, 255)`
+/// (1 best, 255 worst, round half to even) and stored as the queue priority `256 − bin`, like
+/// [`rescale_weight`]. An edge is weighted when its first voxel is in the mask, as ROMEO.jl's
+/// `weights .*= mask` does and as the other ROMEO weights are.
+///
+/// One deviation: ROMEO.jl's `getbestpathweight` writes the weight of the edge from voxel `i` to
+/// `i + n` to `weight[idim + 3i]`, which (1-based, three edges per voxel) is the slot of voxel
+/// `i + 1`'s edge. Every edge then carries the reliability of the edge one voxel before it in
+/// memory order, and the first voxel's edges are left at 0 (bin 255 after scaling). It is an
+/// indexing slip, not a choice: the paper defines an edge's reliability from its own two voxels.
+/// Here each edge gets its own two voxels' `R` (CONTRIBUTING principle 3).
 pub fn calculate_weights_bestpath(
     phase: &[f64],
     mask: &[u8],
@@ -676,11 +695,8 @@ pub fn calculate_weights_bestpath(
         }
     }
 
-    // R = 1 / sqrt(D²)
-    let r: Vec<f64> = d2.iter().map(|&v| {
-        let d = v.sqrt();
-        if d > 1e-12 { 1.0 / d } else { 0.0 }
-    }).collect();
+    // R = 1 / sqrt(D²); D = 0 gives R = ∞ (the best bin), as in ROMEO.jl
+    let r: Vec<f64> = d2.iter().map(|&v| 1.0 / v.sqrt()).collect();
 
     // Edge weights: R[i] + R[i+n] for each direction
     let mut weights = vec![0u8; 3 * n_total];
@@ -698,14 +714,13 @@ pub fn calculate_weights_bestpath(
                     let idx = idx3d(i, j, k, nx, ny);
                     let idx_n = idx3d(ni, nj, nk, nx, ny);
 
-                    if mask[idx] == 0 || mask[idx_n] == 0 { continue; }
+                    if mask[idx] == 0 { continue; }
 
+                    // Higher w = more consistent; ROMEO.jl's bin is 1 for the best edges
                     let w = r[idx] + r[idx_n];
-                    // Scale: lower w = more consistent = higher weight
-                    // ROMEO.jl: scale(w) = min(max(round((1 - w/10) * 255), 1), 255)
-                    let scaled = ((1.0 - w / 10.0) * 255.0).round().clamp(1.0, 255.0) as u8;
-                    let edge_idx = dim * n_total + idx3d(i, j, k, nx, ny);
-                    weights[edge_idx] = scaled;
+                    let bin = ((1.0 - w / 10.0) * 255.0).round_ties_even().clamp(1.0, 255.0);
+                    let edge_idx = dim * n_total + idx;
+                    weights[edge_idx] = (256.0 - bin) as u8;
                 }
             }
         }
@@ -960,13 +975,13 @@ fn finish_3d_unwrap(
             unwrapped, visited, num_regions, weights, nx, ny, nz,
         );
         if params.correct_regions {
-            // correct_regions on remaining regions
-            for &r in &remaining {
-                correct_regions(unwrapped, visited, r);
-            }
+            correct_regions(unwrapped, visited, &remaining);
         }
     } else if params.correct_regions && num_regions > 0 {
-        correct_regions(unwrapped, visited, num_regions);
+        // ROMEO.jl corrects regions only after merging; here every seed's region is corrected
+        // on its own (see `RomeoParams::correct_regions`)
+        let regions: Vec<u8> = (1..=num_regions).collect();
+        correct_regions(unwrapped, visited, &regions);
     }
 
     // correctglobal for 3D: subtract median n·2π offset
@@ -1277,11 +1292,12 @@ fn correct_global_offset(phase: &mut [f64], mask: &[u8]) {
     }
 }
 
-/// Correct each region's median to nearest 0 by subtracting n·2π.
+/// Correct each listed region's median to nearest 0 by subtracting n·2π.
 ///
-/// Matches ROMEO.jl `correct_regions!`.
-fn correct_regions(phase: &mut [f64], visited: &[u8], num_regions: u8) {
-    for region in 1..=num_regions {
+/// Matches ROMEO.jl `correct_regions!` (`src/region_handling.jl:1-5`), which corrects the regions
+/// `merge_regions!` returns.
+fn correct_regions(phase: &mut [f64], visited: &[u8], regions: &[u8]) {
+    for &region in regions {
         let mut wraps: Vec<f64> = Vec::new();
         for i in 0..phase.len() {
             if visited[i] == region && phase[i].is_finite() {
@@ -1306,7 +1322,15 @@ fn correct_regions(phase: &mut [f64], visited: &[u8], num_regions: u8) {
 ///
 /// Calculates weighted phase offset between adjacent region pairs,
 /// then iteratively merges regions starting from the largest.
-/// Matches ROMEO.jl `merge_regions!`.
+/// Matches ROMEO.jl `merge_regions!` (`src/region_handling.jl:7-63`, 08776d4): an edge between two
+/// regions counts with `255 − bin` (the best edge 254, the worst 0), which with the priority
+/// `256 − bin` stored here is `priority − 1`.
+///
+/// One deviation: ROMEO.jl relabels a merged region as the region it joins only when the offset
+/// between them is not 0 (`if offset != 0`). With an offset of 0 the merged region keeps its own
+/// label, so `correct_regions!`, which shifts only the remaining regions, can then shift the region
+/// it joined by 2π and leave it behind, opening a 2π step along a border the merge found
+/// consistent. Here a merged region always takes the label of the region it joins.
 fn merge_regions_post(
     phase: &mut [f64],
     visited: &mut [u8],
@@ -1348,8 +1372,7 @@ fn merge_regions_post(
                     if ri == 0 || rj == 0 || ri == rj { continue; }
 
                     let edge_idx = dim * n_total + idx3d(i, j, k, nx, ny);
-                    let w = 255u16.saturating_sub(weights[edge_idx] as u16);
-                    let w = if w == 255 { 0 } else { w as i64 };
+                    let w = weights[edge_idx].saturating_sub(1) as i64;
 
                     offsets[flat(ri, rj)] += (phase[idx] - phase[idx_n]) * w as f64;
                     offset_counts[flat(ri, rj)] += w;
@@ -1400,14 +1423,11 @@ fn merge_regions_post(
 
         for &(ri, rj, count) in &merge_pairs {
             if corrected[rj] { continue; }
-            let offset = (offsets[flat(ri, rj)] / count as f64 / TWO_PI).round();
-            if offset != 0.0 {
-                let correction = offset * TWO_PI;
-                for v in 0..n_total {
-                    if visited[v] == rj as u8 {
-                        phase[v] += correction;
-                        visited[v] = ri as u8;
-                    }
+            let correction = (offsets[flat(ri, rj)] / count as f64 / TWO_PI).round() * TWO_PI;
+            for v in 0..n_total {
+                if visited[v] == rj as u8 {
+                    phase[v] += correction;
+                    visited[v] = ri as u8;
                 }
             }
             corrected[rj] = true;
@@ -2187,44 +2207,107 @@ mod tests {
     }
 
     #[test]
-    fn test_bestpath_weights_smooth_gradient() {
+    fn bestpath_weights_rank_a_noisy_voxel_below_a_smooth_field() {
         let n = 8;
         let total = n * n * n;
-        // Small smooth gradient in x
-        let phase: Vec<f64> = (0..total).map(|i| 0.1 * (i % n) as f64).collect();
         let mask = vec![1u8; total];
 
-        let weights = calculate_weights_bestpath(&phase, &mask, n, n, n);
-
-        // The previous assertion here was `w <= 255` on a `u8`, which is true by type and so
-        // could never fail. What is actually worth pinning is that the weights respond to the
-        // phase at all, which needs two assertions pulling in opposite directions -- a bound
-        // alone is satisfied by a function that ignores its input and returns a constant.
-        //
-        // `scale(w) = clamp((1 - w/10) * 255, 1, 255)` with `w` the summed second-order phase
-        // inconsistency, so a smooth field sits near the top of the range. Note the range is
-        // *not* very discriminating: measured means are 255.0 constant, 249.8 for this
-        // gradient and 247.6 for uniform noise, so a high mean on its own says little.
-        let assigned: Vec<u8> = weights.iter().copied().filter(|&w| w > 0).collect();
-        assert!(!assigned.is_empty(), "no edge weight was assigned at all");
-        assert!(
-            assigned.iter().all(|&w| w >= 200),
-            "a smooth gradient should score near the top of the range; min was {:?}",
-            assigned.iter().min()
-        );
-
-        // A perfectly flat field has zero second-order difference everywhere, so every assigned
-        // edge scores exactly 255. This gradient wraps every `n` voxels, and that discontinuity
-        // pulls some edges below 255. A function returning a constant passes the bound above
-        // and fails here.
+        // A flat field has D = 0, so R = ∞ and every edge gets ROMEO.jl's best bin (1),
+        // stored as priority 255.
         let flat = calculate_weights_bestpath(&vec![0.5f64; total], &mask, n, n, n);
         assert!(
             flat.iter().filter(|&&w| w > 0).all(|&w| w == 255),
             "a constant field should score a flat 255"
         );
+
+        // A spike at one voxel makes the second differences around it large, so R is small and
+        // ROMEO.jl's bin is close to 255 (worst): the edges at the spike go last.
+        let mut phase = vec![0.5f64; total];
+        let spike = idx3d(4, 4, 4, n, n);
+        phase[spike] = 2.5;
+        let w = calculate_weights_bestpath(&phase, &mask, n, n, n);
+        let at_spike = w[spike];
+        let far = w[idx3d(1, 1, 1, n, n)];
+        assert_eq!(far, 255, "an edge far from the spike keeps the best priority");
         assert!(
-            assigned.iter().any(|&w| w < 255),
-            "the gradient's wrap discontinuity should pull some edges below 255"
+            at_spike > 0 && at_spike < 100,
+            "an edge at the spike should go late, got priority {at_spike}"
+        );
+    }
+
+    #[test]
+    fn bestpath_weights_match_romeo_jl_bins() {
+        // ROMEO.jl `calculateweights_bestpath`: bin = clamp(round((1 − (R[i] + R[i+n])/10)·255),
+        // 1, 255) with R = 1/D, D² the summed squared wrapped second differences over the 13
+        // distinct neighbour offsets; priority = 256 − bin, on the edge's own two voxels.
+        let (nx, ny, nz) = (6, 5, 4);
+        let total = nx * ny * nz;
+        let phase: Vec<f64> = (0..total)
+            .map(|i| wrap_angle(0.9 * (i as f64).sin() + 0.3 * (i as f64 * 0.37).cos()))
+            .collect();
+        let mask = vec![1u8; total];
+        let w = calculate_weights_bestpath(&phase, &mask, nx, ny, nz);
+
+        let strides = [1i64, nx as i64, (nx * ny) as i64];
+        let mut offs = Vec::new();
+        for a in -1i64..=1 { for b in -1i64..=1 { for c in -1i64..=1 {
+            let o = (a * strides[0] + b * strides[1] + c * strides[2]).abs();
+            if o != 0 && !offs.contains(&o) { offs.push(o); }
+        }}}
+        let mut d2 = vec![0.0; total];
+        for &o in &offs {
+            let o = o as usize;
+            for i in o..total - o {
+                d2[i] += (wrap_angle(phase[i - o] - phase[i]) - wrap_angle(phase[i] - phase[i + o])).powi(2);
+            }
+        }
+        let r: Vec<f64> = d2.iter().map(|&v| 1.0 / v.sqrt()).collect();
+        for k in 0..nz { for j in 0..ny { for i in 0..nx - 1 {
+            let v = idx3d(i, j, k, nx, ny);
+            let bin = ((1.0 - (r[v] + r[v + 1]) / 10.0) * 255.0).round_ties_even().clamp(1.0, 255.0);
+            assert_eq!(w[v] as f64, 256.0 - bin, "x edge at ({i},{j},{k})");
+        }}}
+    }
+
+    #[test]
+    fn bestpath_unwrapping_grows_around_a_noisy_column() {
+        // A smooth field (a 14 rad bump plus a ramp) with one very noisy column. Grown best edges
+        // first, the noise is reached last and the rest unwraps with one 2π count; grown worst
+        // first, the growth goes through the noise and about half the voxels get a wrong count.
+        let n = 28;
+        let total = n * n * n;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut uniform = || {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let mut truth = vec![0.0; total];
+        let mut mask = vec![0u8; total];
+        let c = n as f64 / 2.0;
+        for k in 0..n { for j in 0..n { for i in 0..n {
+            let (x, y, z) = (i as f64 - c, j as f64 - c, k as f64 - c);
+            let r2 = x * x + y * y + z * z;
+            let sd = if ((x - 5.0).powi(2) + y * y).sqrt() < 4.0 { 1.0 } else { 0.15 };
+            let g = (-2.0 * uniform().ln()).sqrt() * (2.0 * PI * uniform()).cos();
+            let v = idx3d(i, j, k, n, n);
+            truth[v] = 14.0 * (-r2 / 72.0).exp() + 0.25 * x + sd * g;
+            mask[v] = (r2 < 12.5 * 12.5) as u8;
+        }}}
+        let phase: Vec<f64> = truth.iter().map(|&t| wrap_angle(t)).collect();
+        let params = RomeoParams { bestpath: true, ..Default::default() };
+        let u = unwrap_romeo(&phase, &[], None, 0.0, 0.0, &mask, &params, &grid(n));
+
+        let mut counts = std::collections::HashMap::new();
+        let mut inside = 0usize;
+        for v in 0..total {
+            if mask[v] == 0 { continue; }
+            inside += 1;
+            *counts.entry(((u[v] - truth[v]) / TWO_PI).round() as i64).or_insert(0usize) += 1;
+        }
+        let wrong = inside - counts.values().max().unwrap();
+        assert!(
+            (wrong as f64) < 0.02 * inside as f64,
+            "{wrong} of {inside} voxels got a different 2π count from the rest"
         );
     }
 
@@ -2308,6 +2391,45 @@ mod tests {
 
         for &v in &unwrapped {
             assert!(v.is_finite());
+        }
+    }
+
+    #[test]
+    fn region_merging_joins_regions_linked_by_the_best_edges() {
+        // Two regions along x, the second 2π above the first, joined by edges with the best
+        // priority (255). ROMEO.jl counts each such edge with 255 − bin = 254.
+        let n = 8;
+        let mut phase = vec![0.1; n];
+        for v in 4..n { phase[v] += TWO_PI; }
+        let mut visited: Vec<u8> = (0..n).map(|v| if v < 4 { 1 } else { 2 }).collect();
+        let mut weights = vec![0u8; 3 * n];
+        for v in 0..n - 1 { weights[v] = 255; }
+
+        let remaining = merge_regions_post(&mut phase, &mut visited, 2, &weights, n, 1, 1);
+        assert_eq!(remaining, vec![1]);
+        assert!(visited.iter().all(|&r| r == 1));
+        for &p in &phase { assert!((p - 0.1).abs() < 1e-12, "got {p}"); }
+    }
+
+    #[test]
+    fn region_correction_shifts_merged_regions_together() {
+        // Region 1 (voxels 0-4) is consistent with region 2 (voxels 5-6) across their border
+        // (merge offset 0). Corrected after merging, both move by the merged region's 2π count, so
+        // the border stays continuous; corrected one by one, region 2 alone would move by 4π.
+        let n = 7;
+        let mut phase = vec![TWO_PI + 0.1; n];
+        phase[5] = TWO_PI + 2.0;
+        phase[6] = TWO_PI + 3.5;
+        let before = phase.clone();
+        let mut visited: Vec<u8> = (0..n).map(|v| if v < 5 { 1 } else { 2 }).collect();
+        let mut weights = vec![0u8; 3 * n];
+        for v in 0..n - 1 { weights[v] = 255; }
+        let mask = vec![1u8; n];
+        let params = RomeoParams { max_seeds: 2, merge_regions: true, correct_regions: true, ..Default::default() };
+
+        finish_3d_unwrap(&mut phase, &mut visited, 2, &weights, &mask, &params, n, 1, 1);
+        for v in 0..n {
+            assert!((phase[v] - (before[v] - TWO_PI)).abs() < 1e-12, "voxel {v}: {}", phase[v]);
         }
     }
 
