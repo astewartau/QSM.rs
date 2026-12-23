@@ -132,8 +132,8 @@ use crate::kernels::dipole::{dipole_kernel, dipole_kernel_medi};
 use crate::{EchoTime, Grid};
 
 use super::medi::{
-    bounding_box, cgsolve, dataterm_mask, dconv, dconv_weighted, fgrad, gradient_mask, par_fill,
-    par_update, reg, CgBuffers, EchoMagnitudes,
+    bounding_box, cgsolve, dataterm_mask, dconv, dconv_weighted, edge_weight, fgrad, gauss_newton_step,
+    gradient_mask, merit_reweight, par_fill, par_update, reg, CgBuffers, EchoMagnitudes,
 };
 
 /// Which dipole kernel [`tfi`] uses: they differ only on grids with an odd number of voxels
@@ -406,15 +406,7 @@ fn tfi_l1(
         dconv(&px, &d, &mut fft, &mut buf, &mut t);
         par_fill(&mut w, |i| model(m[i], t[i]));
         // reg_MEDI(opts, P(x), PHP): Vr = 1./sqrt(abs(wG.*grad(real(P(x)))).^2 + e)
-        fgrad(&px, dims, vs, &mut g);
-        for c in 0..3 {
-            let (wgc, gc) = (&wg[c], &g[c]);
-            par_fill(&mut wvw[c], |i| {
-                let u = wgc[i] * gc[i];
-                let vr = 1.0 / (u * u + e[i]).sqrt();
-                wgc[i] * vr * wgc[i]
-            });
-        }
+        edge_weight(&px, &wg, |i| e[i], dims, vs, &mut g, &mut wvw);
         // fidelity weight: conj(opts.m).*opts.m (linear) or conj(w).*w
         if linear {
             par_fill(&mut w2, |i| m[i] * m[i]);
@@ -447,29 +439,14 @@ fn tfi_l1(
             &b, params.cg_tol, params.cg_max_iter, &mut cg,
             |k| progress(base + k, total),
         );
-        let dx = &cg.x;
-
-        // res_norm_ratio = norm(dx)/norm(x); x = x + dx
-        let ndx = dx.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let nrm_x = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-        res_norm_ratio = ndx / nrm_x;
-        par_update(&mut x, |i, v| *v += dx[i]);
+        res_norm_ratio = gauss_newton_step(&mut x, &cg.x);
 
         if params.merit {
             // wres = W(opts.m, P(x)) - b0, used inside the mask only
             par_fill(&mut px, |i| p[i] * x[i]);
             dconv(&px, &d, &mut fft, &mut buf, &mut t);
             let wres: Vec<Complex64> = mask_idx.iter().map(|&i| model(m[i], t[i]) - b0[i]).collect();
-            let mean = wres.iter().copied().sum::<Complex64>() / mask_idx.len() as f64;
-            // factor = std(abs(a))*6, MATLAB's std (normalised by N-1)
-            let a: Vec<f64> = wres.iter().map(|&v| (v - mean).norm()).collect();
-            let am = a.iter().sum::<f64>() / a.len() as f64;
-            let sd = (a.iter().map(|v| (v - am).powi(2)).sum::<f64>() / (a.len() as f64 - 1.0)).sqrt();
-            let factor = sd * 6.0;
-            for (q, &i) in mask_idx.iter().enumerate() {
-                let r = (a[q] / factor).max(1.0);
-                n_std[i] *= r * r;
-            }
+            merit_reweight(&wres, &mask_idx, &mut n_std);
             dataterm_mask(params.data_weighting, &n_std, &mask, &mut m);
             data(&m, &mut b0);
         }
@@ -629,10 +606,7 @@ fn tfi_offset(
             |k| progress(base + k, total),
         );
         let (dy, dc) = cg.x.split_at(n);
-        let ndx = dy.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let nrm_x = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-        res_norm_ratio = ndx / nrm_x;
-        par_update(&mut x, |i, v| *v += dy[i]);
+        res_norm_ratio = gauss_newton_step(&mut x, dy);
         c.iter_mut().zip(dc).for_each(|(v, d)| *v += d);
 
         if params.merit {

@@ -230,6 +230,7 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 use crate::fft::{Box3, Fft3dWorkspace, FftOpts};
 use crate::kernels::dipole::dipole_kernel;
+use crate::utils::padding::{pad3d, unpad3d};
 use crate::{EchoTime, Grid};
 
 /// MEDI parameters (`MEDI_L1.m` / `parse_QSM_input.m` defaults)
@@ -402,37 +403,16 @@ pub fn medi(
         );
     }
     // padarray(..., pad, 'post'), then x = x(1:matrix_size0(1), ...)
-    let (mx, my, mz) = (nx + px, ny + py, nz + pz);
-    let pad = |v: &[f64]| -> Vec<f64> {
-        let mut out = vec![0.0; mx * my * mz];
-        for k in 0..nz {
-            for j in 0..ny {
-                let (src, dst) = (nx * (j + ny * k), mx * (j + my * k));
-                out[dst..dst + nx].copy_from_slice(&v[src..src + nx]);
-            }
-        }
-        out
-    };
-    let mask_f: Vec<f64> = mask.iter().map(|&m| m as f64).collect();
-    let mask_p: Vec<u8> = pad(&mask_f).iter().map(|&v| v as u8).collect();
-    let pgrid = Grid::new(mx, my, mz, grid.vsx(), grid.vsy(), grid.vsz());
-    let csf_p: Option<Vec<bool>> = csf.map(|c| {
-        let f: Vec<f64> = c.iter().map(|&b| b as u8 as f64).collect();
-        pad(&f).iter().map(|&v| v != 0.0).collect()
-    });
+    let pdims = (nx + px, ny + py, nz + pz);
+    let pad = |v: &[f64]| pad3d(v, grid.dims, pdims);
+    let pgrid = Grid::new(pdims.0, pdims.1, pdims.2, grid.vsx(), grid.vsy(), grid.vsz());
+    let csf_p = csf.map(|c| pad3d(&c, grid.dims, pdims));
     let r2s_p = r2s_msmv.as_deref().map(pad);
     let chi = medi_l1(
-        &pad(local_field), &mask_p, &pad(&imag), &pad(&n_std), csf_p.as_deref(), r2s_p.as_deref(),
-        &pgrid, bdir, params, progress,
+        &pad(local_field), &pad3d(mask, grid.dims, pdims), &pad(&imag), &pad(&n_std), csf_p.as_deref(),
+        r2s_p.as_deref(), &pgrid, bdir, params, progress,
     );
-    let mut out = vec![0.0; n];
-    for k in 0..nz {
-        for j in 0..ny {
-            let (dst, src) = (nx * (j + ny * k), mx * (j + my * k));
-            out[dst..dst + nx].copy_from_slice(&chi[src..src + nx]);
-        }
-    }
-    out
+    unpad3d(&chi, pdims, grid.dims)
 }
 
 /// `MEDI_L1.m` on an `iMag`, an `N_std` and, for MEDI+0, a `Mask_CSF`
@@ -532,7 +512,6 @@ fn medi_l1(
             acc[i] += params.lambda_csf * (t1[q] - mean);
         }
     };
-    let e = 1e-6;
     let dims = grid.dims;
     let mut x = vec![0.0f64; n];
     // wG.*Vr.*wG per direction, Vr = 1./sqrt(abs(wG.*grad(real(x))).^2 + e)
@@ -551,16 +530,8 @@ fn medi_l1(
     let mut iter = 0;
     while res_norm_ratio > params.tol && iter < params.max_iter {
         iter += 1;
-        // Vr = 1./sqrt(abs(wG.*grad(real(x))).^2 + e), per direction; kept as wG.*Vr.*wG
-        fgrad(&x, dims, vs, &mut g);
-        for c in 0..3 {
-            let (wgc, gc) = (&wg[c], &g[c]);
-            par_fill(&mut wvw[c], |i| {
-                let u = wgc[i] * gc[i];
-                let vr = 1.0 / (u * u + e).sqrt();
-                wgc[i] * vr * wgc[i]
-            });
-        }
+        // Vr = 1./sqrt(abs(wG.*grad(real(x))).^2 + e), e = 0.000001
+        edge_weight(&x, &wg, |_| 1e-6, dims, vs, &mut g, &mut wvw);
         // w = W(m, x) = m.*exp(1i*Dconv(x))
         dconv(&x, &d, &mut fft, &mut buf, &mut t);
         par_fill(&mut w, |i| m[i] * Complex64::new(0.0, t[i]).exp());
@@ -585,13 +556,7 @@ fn medi_l1(
             &b, params.cg_tol, params.cg_max_iter, &mut cg,
             |k| progress(base + k, total),
         );
-        let dx = &cg.x;
-
-        // res_norm_ratio = norm(dx)/norm(x); x = x + dx
-        let ndx = dx.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let nrm_x = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-        res_norm_ratio = ndx / nrm_x;
-        par_update(&mut x, |i, v| *v += dx[i]);
+        res_norm_ratio = gauss_newton_step(&mut x, &cg.x);
 
         if params.merit {
             // wres = m.*exp(1i*real(ifftn(D.*fftn(x)))) - b0, used inside the mask only
@@ -600,16 +565,7 @@ fn medi_l1(
                 .iter()
                 .map(|&i| m[i] * Complex64::new(0.0, t[i]).exp() - b0[i])
                 .collect();
-            let mean = wres.iter().copied().sum::<Complex64>() / mask_idx.len() as f64;
-            // factor = std(abs(a))*6, MATLAB's std (normalised by N-1)
-            let a: Vec<f64> = wres.iter().map(|&v| (v - mean).norm()).collect();
-            let am = a.iter().sum::<f64>() / a.len() as f64;
-            let sd = (a.iter().map(|v| (v - am).powi(2)).sum::<f64>() / (a.len() as f64 - 1.0)).sqrt();
-            let factor = sd * 6.0;
-            for (q, &i) in mask_idx.iter().enumerate() {
-                let r = (a[q] / factor).max(1.0);
-                n_std[i] *= r * r;
-            }
+            merit_reweight(&wres, &mask_idx, &mut n_std);
             tempn.copy_from_slice(&n_std);
             if let Some(k) = &sphere_k {
                 smv_noise(&mut tempn, k, &mut fft, &mut buf);
@@ -632,6 +588,52 @@ fn medi_l1(
         });
     }
     x
+}
+
+/// `reg_MEDI.m`'s edge weight `wG.*Vr.*wG` per direction, `Vr = 1./sqrt(abs(wG.*grad(x)).^2 + e)`
+/// with `e` per voxel (`g` holds `grad(x)` afterwards)
+#[allow(clippy::too_many_arguments)]
+pub(super) fn edge_weight(
+    x: &[f64],
+    wg: &[Vec<f64>; 3],
+    e: impl Fn(usize) -> f64 + Sync + Send,
+    dims: (usize, usize, usize),
+    vs: [f64; 3],
+    g: &mut [Vec<f64>; 3],
+    wvw: &mut [Vec<f64>; 3],
+) {
+    fgrad(x, dims, vs, g);
+    for c in 0..3 {
+        let (wgc, gc) = (&wg[c], &g[c]);
+        par_fill(&mut wvw[c], |i| {
+            let u = wgc[i] * gc[i];
+            let vr = 1.0 / (u * u + e(i)).sqrt();
+            wgc[i] * vr * wgc[i]
+        });
+    }
+}
+
+/// `res_norm_ratio = norm(dx)/norm(x); x = x + dx` (`MEDI_L1.m`); returns `res_norm_ratio`
+pub(super) fn gauss_newton_step(x: &mut [f64], dx: &[f64]) -> f64 {
+    let ndx = dx.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let nrm_x = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+    par_update(x, |i, v| *v += dx[i]);
+    ndx / nrm_x
+}
+
+/// MERIT (`MEDI_L1.m`): from the residual `wres` on the mask's voxels `mask_idx`,
+/// `a = abs(wres - mean(wres))`, `factor = std(a)*6` (MATLAB's std, normalised by N-1), and
+/// `N_std(Mask) = N_std(Mask).*max(a/factor, 1).^2`
+pub(super) fn merit_reweight(wres: &[Complex64], mask_idx: &[usize], n_std: &mut [f64]) {
+    let mean = wres.iter().copied().sum::<Complex64>() / mask_idx.len() as f64;
+    let a: Vec<f64> = wres.iter().map(|&v| (v - mean).norm()).collect();
+    let am = a.iter().sum::<f64>() / a.len() as f64;
+    let sd = (a.iter().map(|v| (v - am).powi(2)).sum::<f64>() / (a.len() as f64 - 1.0)).sqrt();
+    let factor = sd * 6.0;
+    for (q, &i) in mask_idx.iter().enumerate() {
+        let r = (a[q] / factor).max(1.0);
+        n_std[i] *= r * r;
+    }
 }
 
 /// `out[i] = f(i)` for every `i` (over threads with the `parallel` feature)
