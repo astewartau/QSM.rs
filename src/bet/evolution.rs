@@ -30,6 +30,11 @@
 //!   - `t2`/`t98` are newimage's `robustmin`/`robustmax` (`find_thresholds`, a histogram method),
 //!     and `tm` is the `⌊n/2⌋`-th smallest value;
 //!   - `-f`, `-w` and `-g` are rounded to single precision, as bet2 reads them;
+//!   - a pass is rerun, from the starting sphere with stronger smoothing, while bet2's
+//!     `Mesh::self_intersection` score is over 4000, up to 10 reruns (`bet2.cpp:793-849`). The
+//!     score is bet2's own ([`super::mesh::self_intersection_heuristic`]): every ordered pair of
+//!     non-adjacent vertices closer than the mean neighbour distance, 6.6 M checks per pass on
+//!     the default mesh (about 11 ms natively);
 //!   - the mask is `make_mask_from_mesh`: the triangles drawn as bet2's `draw_mesh` draws them,
 //!     then a 6-connected spread from the mesh's mean point, with no hole filling;
 //!   - the image is rounded to single precision first: bet2 holds it as `volume<float>`, whether
@@ -50,6 +55,14 @@
 //!     port with [`BetOrientation::AsStored`] give **identical** masks (0 of 1.55 M voxels
 //!     differ). With the FSL flip they differ in 3,680; with the flip and without the
 //!     single-precision rounding (this port before both), in 8,312 (Dice 0.9973).
+//!   - **A head whose first surface folds** (`tests/bet_bet2_parity.rs`,
+//!     `bet_reruns_a_folded_surface_as_bet2_does`; measured 2026-12-23): bet2 scores the first
+//!     pass 6148 (`-f 0.5`) and 13263 (`-f 0.2`) and reruns once; QSM.rs scores it 6249 and
+//!     14202 and reruns once too. Dice against bet2's masks is 0.9975 and 0.9908 (0.9845 and
+//!     0.9640 when the first pass is kept). The rerun is sensitive to rounding on this head:
+//!     two builds of bet2 (QSM-CI's image and a native build) agree to Dice 1.0000 and 0.9996,
+//!     and the order in which QSM.rs sums a vertex's neighbours moves the `-f 0.2` mask by
+//!     about 260 voxels.
 //!   - **Undefined behaviour in bet2:** a sample index outside the whole volume buffer is read
 //!     as 0 here.
 //! - **In QSM pipelines.** MEDI runs BET on `iMag = sqrt(sum(abs(iField).^2,4))`, the RSS over
