@@ -117,7 +117,7 @@ use crate::utils::gradient::{bdiv_inplace, fgrad_inplace};
 use crate::utils::padding::{pad3d, unpad3d};
 use crate::utils::apply_mask_zero;
 use crate::{EchoTime, Grid};
-use super::admm::prepare_fansi_spectral;
+use super::admm::{fansi_magnitude_weight, fansi_ppm_to_rad, prepare_fansi_spectral};
 use num_complex::Complex64;
 
 /// NLTV algorithm parameters (QSM.jl `nltv` defaults)
@@ -213,7 +213,7 @@ pub fn nltv(
     let guard = params.newton_guard;
 
     // ppm -> radians, as the nonlinear data term needs.
-    let ppm_to_rad = 2.0 * std::f64::consts::PI * crate::constants::GAMMA_BAR_MHZ_PER_T * params.b0 * params.te.seconds(&params.echo_times, "NLTV");
+    let ppm_to_rad = fansi_ppm_to_rad(params.b0, params.te.seconds(&params.echo_times, "NLTV"));
 
     // Zero padding to a fast FFT size (QSM.jl `pad`, `(0, 0, 0)` by default). Every step is
     // shift-equivariant, so placing the data in the corner is the same as centring it.
@@ -226,12 +226,7 @@ pub fn nltv(
     let phase: Vec<f64> = local_field.iter().map(|&f| f * ppm_to_rad).collect();
     let fp = pad3d(&phase, dims, pdims);
     // W^2 / mu
-    let mag_max = magnitude.iter().cloned().fold(0.0f64, f64::max);
-    let w: Vec<f64> = (0..magnitude.len())
-        .map(|i| {
-            if mask[i] == 0 || mag_max <= 0.0 { 0.0 } else { (2.0 * magnitude[i] / mag_max).min(1.0) }
-        })
-        .collect();
+    let w = fansi_magnitude_weight(mask, magnitude);
     let w2: Vec<f64> = pad3d(&w, dims, pdims).into_iter().map(|v| v * v / mu).collect();
 
     let (mut fft_ws, d, l) = prepare_fansi_spectral(&pgrid, bdir);

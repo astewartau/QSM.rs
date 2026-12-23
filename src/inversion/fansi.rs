@@ -125,9 +125,8 @@
 //! The facts above that a configuration can depart from are published as rules in
 //! [`crate::pipeline::rules::RULES`] (each with its strength, basis, reason and source): `fansi.no-laplacian-multi-echo`, `fansi.te-spacing`.
 
-use crate::inversion::admm::{fansi_magnitude_weight, fansi_ppm_to_rad, fansi_unit_ee2, prepare_fansi_kernel, FansiKernel};
-use crate::utils::gradient::{bdiv_inplace, fgrad_inplace};
-use crate::utils::{apply_mask_zero, shrink};
+use crate::inversion::admm::{fansi_chi_denominator, fansi_magnitude_weight, fansi_ppm_to_rad, fansi_unit_ee2, prepare_fansi_kernel, FansiKernel, FansiTv};
+use crate::utils::{apply_mask_zero, shrink, vec_norm};
 use crate::{EchoTime, Grid};
 use num_complex::Complex64;
 use std::f64::consts::PI;
@@ -247,9 +246,38 @@ fn newton_update(z2: f64, step: f64, rhs: f64, w: f64, mu2: f64, guard: bool) ->
     }
 }
 
-/// L2 norm of a real slice.
-fn norm2(v: &[f64]) -> f64 {
-    v.iter().map(|&a| a * a).sum::<f64>().sqrt()
+/// The fidelity subproblem `W*sin(z2 - phase) + mu2*z2 = rhs`, by Newton from the current
+/// `z2`, at most `max_inner` steps, until `||update|| / ||z2|| <= tol` (nlTV.m and nlTGV.m).
+#[allow(clippy::too_many_arguments)]
+fn newton_z2(
+    z2: &mut [f64],
+    update: &mut [f64],
+    phase: &[f64],
+    w: &[f64],
+    rhs: &[f64],
+    mu2: f64,
+    tol: f64,
+    max_inner: usize,
+    guard: bool,
+) {
+    let mut delta = f64::INFINITY;
+    let mut inn = 0usize;
+    while delta > tol && inn < max_inner {
+        inn += 1;
+        let norm_old = vec_norm(z2);
+        for i in 0..z2.len() {
+            let a = z2[i] - phase[i];
+            let numer = w[i] * a.sin() + mu2 * z2[i] - rhs[i];
+            let denom = w[i] * a.cos() + mu2;
+            update[i] = newton_update(z2[i], numer / denom, rhs[i], w[i], mu2, guard);
+            z2[i] -= update[i];
+        }
+        delta = if norm_old > 0.0 {
+            vec_norm(update) / norm_old
+        } else {
+            0.0
+        };
+    }
 }
 
 /// FANSI nlTV/nlTGV dipole inversion.
@@ -294,28 +322,21 @@ fn nltv(
     let n = grid.n_total();
 
     let (mut fft_ws, k) = prepare_fansi_kernel(grid, bdir, params.kernel);
-    // FANSI's E1..E3 are unit-spacing differences.
-    let ee2 = fansi_unit_ee2(grid.dims);
-    let ugrid = Grid::new(grid.nx(), grid.ny(), grid.nz(), 1.0, 1.0, 1.0);
-    let grid = &ugrid;
 
     let (ppm_to_rad, phase, w) = phase_and_weight(local_field, mask, magnitude, params);
 
     let mu1 = params.mu1();
     let mu2 = params.mu2;
     let alpha_over_mu = params.alpha1 / mu1;
+    // FANSI's E1..E3 are unit-spacing differences.
+    let den = fansi_chi_denominator(&k, &fansi_unit_ee2(grid.dims), mu1, mu2, 0.0);
 
     // ADMM variables.
     let mut x = vec![0.0f64; n];
     let mut x_prev = vec![0.0f64; n];
 
-    // Gradient-consistency split (real) and its multipliers.
-    let mut z_dx = vec![0.0f64; n];
-    let mut z_dy = vec![0.0f64; n];
-    let mut z_dz = vec![0.0f64; n];
-    let mut s_dx = vec![0.0f64; n];
-    let mut s_dy = vec![0.0f64; n];
-    let mut s_dz = vec![0.0f64; n];
+    // Gradient-consistency split and its multipliers.
+    let mut tv = FansiTv::new(grid.dims);
 
     // Fidelity-consistency auxiliary z2 = W .* phase ./ (W + mu2), and multiplier.
     let mut z2 = vec![0.0f64; n];
@@ -326,18 +347,9 @@ fn nltv(
     let mut s2 = vec![0.0f64; n];
 
     // Reusable buffers.
-    let mut fdiv = vec![Complex64::new(0.0, 0.0); n];
-    let mut fd2 = vec![Complex64::new(0.0, 0.0); n];
     let mut xhat = vec![Complex64::new(0.0, 0.0); n];
     let mut fx = vec![Complex64::new(0.0, 0.0); n];
 
-    let mut gxc = vec![0.0f64; n];
-    let mut gyc = vec![0.0f64; n];
-    let mut gzc = vec![0.0f64; n];
-    let mut x_dx = vec![0.0f64; n];
-    let mut x_dy = vec![0.0f64; n];
-    let mut x_dz = vec![0.0f64; n];
-    let mut div = vec![0.0f64; n];
     let mut dx = vec![0.0f64; n]; // Dx = real(ifft(k .* fft(x)))
     let mut rhs_z2 = vec![0.0f64; n];
     let mut diff = vec![0.0f64; n];
@@ -346,41 +358,11 @@ fn nltv(
     for t in 0..params.max_iter {
         progress(t + 1, params.max_iter);
 
-        // ---- x-subproblem -------------------------------------------------
-        // Gradient side: mu1 * sum(E_t .* fft(z_d - s_d)) == mu1 * fft(bdiv(z_d - s_d)).
+        // ---- x-subproblem: fidelity side mu2 * conj(K) .* fft(z2 - s2) (K real) ----
         for i in 0..n {
-            gxc[i] = z_dx[i] - s_dx[i];
-            gyc[i] = z_dy[i] - s_dy[i];
-            gzc[i] = z_dz[i] - s_dz[i];
+            xhat[i] = Complex64::new(z2[i] - s2[i], 0.0);
         }
-        bdiv_inplace(&mut div, &gxc, &gyc, &gzc, grid);
-        for i in 0..n {
-            fdiv[i] = Complex64::new(div[i], 0.0);
-        }
-        fft_ws.fft3d(&mut fdiv);
-
-        // Fidelity side: mu2 * conj(K) .* fft(z2 - s2) (K real -> conj = K).
-        for i in 0..n {
-            fd2[i] = Complex64::new(z2[i] - s2[i], 0.0);
-        }
-        fft_ws.fft3d(&mut fd2);
-
-        for i in 0..n {
-            // NOTE the minus on the gradient-consistency term: the adjoint of the
-            // crate's forward-difference `fgrad` is `-bdiv` (not `+bdiv`), so the
-            // spectral term mu1*sum(E_t.*F(z_d-s_d)) = -mu1*F(bdiv(z_d-s_d)).
-            // Matches QSM.rs's own TV-ADMM (`f_hat - rho*fft(bdiv...)`). Using +bdiv
-            // fails to cancel mu1*∇*∇ at the fixed point, doubling the effective
-            // regularization and damping the susceptibility amplitude.
-            let num = -mu1 * fdiv[i] + mu2 * k[i] * fd2[i];
-            let den = mu2 * k[i] * k[i] + mu1 * ee2[i];
-            // Guard the dipole null-space (DC and any singular bin): both the
-            // dipole kernel and the Laplacian vanish there, so susceptibility is
-            // undetermined up to a constant. Zero it (matches TV's inv_a guard);
-            // dividing FFT round-off by ~0 would otherwise create a huge DC pedestal.
-            xhat[i] = if den > 1e-20 { num / den } else { Complex64::new(0.0, 0.0) };
-        }
-        fft_ws.ifft3d(&mut xhat);
+        tv.chi_update(&mut fft_ws, &k, &den, mu1, mu2, &mut xhat);
         x_prev.copy_from_slice(&x);
         for i in 0..n {
             x[i] = xhat[i].re;
@@ -391,7 +373,7 @@ fn nltv(
         for i in 0..n {
             diff[i] = x[i] - x_prev[i];
         }
-        let x_update = 100.0 * norm2(&diff) / norm2(&x);
+        let x_update = 100.0 * vec_norm(&diff) / vec_norm(&x);
         if x_update < params.tol_update || x_update.is_nan() {
             progress(t + 1, t + 1);
             break;
@@ -407,16 +389,7 @@ fn nltv(
             fx[i] = Complex64::new(x[i], 0.0);
         }
         fft_ws.fft3d(&mut fx);
-
-        fgrad_inplace(&mut x_dx, &mut x_dy, &mut x_dz, &x, grid);
-        for i in 0..n {
-            z_dx[i] = shrink(x_dx[i] + s_dx[i], alpha_over_mu);
-            z_dy[i] = shrink(x_dy[i] + s_dy[i], alpha_over_mu);
-            z_dz[i] = shrink(x_dz[i] + s_dz[i], alpha_over_mu);
-            s_dx[i] += x_dx[i] - z_dx[i];
-            s_dy[i] += x_dy[i] - z_dy[i];
-            s_dz[i] += x_dz[i] - z_dz[i];
-        }
+        tv.update(&x, alpha_over_mu);
 
         // ---- fidelity auxiliary (z2) via Newton ---------------------------
         // Dx = real(ifft(K .* Fx)) ; rhs_z2 = mu2 * (Dx + s2) ; z2 init = Dx + s2.
@@ -430,24 +403,7 @@ fn nltv(
             z2[i] = rhs_z2[i] / mu2;
         }
 
-        let mut delta = f64::INFINITY;
-        let mut inn = 0usize;
-        while delta > params.tol_delta && inn < 10 {
-            inn += 1;
-            let norm_old = norm2(&z2);
-            for i in 0..n {
-                let a = z2[i] - phase[i];
-                let numer = w[i] * a.sin() + mu2 * z2[i] - rhs_z2[i];
-                let denom = w[i] * a.cos() + mu2;
-                update[i] = newton_update(z2[i], numer / denom, rhs_z2[i], w[i], mu2, params.newton_guard);
-                z2[i] -= update[i];
-            }
-            delta = if norm_old > 0.0 {
-                norm2(&update) / norm_old
-            } else {
-                0.0
-            };
-        }
+        newton_z2(&mut z2, &mut update, &phase, &w, &rhs_z2, mu2, params.tol_delta, 10, params.newton_guard);
 
         // ---- multiplier update --------------------------------------------
         // s2 = s2 + Dx - z2.
@@ -849,12 +805,12 @@ fn nltgv(
         }
 
         // ---- convergence --------------------------------------------------
-        let xnorm = norm2(&x);
+        let xnorm = vec_norm(&x);
         if xnorm > 0.0 {
             for i in 0..n {
                 diff[i] = x[i] - x_prev[i];
             }
-            let x_update = 100.0 * norm2(&diff) / xnorm;
+            let x_update = 100.0 * vec_norm(&diff) / xnorm;
             if x_update < params.tol_update || x_update.is_nan() {
                 progress(t + 1, t + 1);
                 break;
@@ -962,24 +918,7 @@ fn nltgv(
             rhs_z2[i] = mu2 * (dx[i] + s2[i]);
             z2[i] = rhs_z2[i] / mu2;
         }
-        let mut delta = f64::INFINITY;
-        let mut inn = 0usize;
-        while delta > params.tol_delta && inn < 50 {
-            inn += 1;
-            let norm_old = norm2(&z2);
-            for i in 0..n {
-                let a = z2[i] - phase[i];
-                let numer = w[i] * a.sin() + mu2 * z2[i] - rhs_z2[i];
-                let denom = w[i] * a.cos() + mu2;
-                update[i] = newton_update(z2[i], numer / denom, rhs_z2[i], w[i], mu2, params.newton_guard);
-                z2[i] -= update[i];
-            }
-            delta = if norm_old > 0.0 {
-                norm2(&update) / norm_old
-            } else {
-                0.0
-            };
-        }
+        newton_z2(&mut z2, &mut update, &phase, &w, &rhs_z2, mu2, params.tol_delta, 50, params.newton_guard);
 
         // ---- multiplier updates -------------------------------------------
         for i in 0..n {

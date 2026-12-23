@@ -11,7 +11,7 @@ use crate::Grid;
 use crate::kernels::dipole::dipole_kernel;
 use crate::kernels::laplacian::laplacian_kernel;
 use crate::utils::gradient::{bdiv_inplace, fgrad_inplace};
-use crate::utils::relative_change;
+use crate::utils::{relative_change, shrink};
 
 /// Pre-allocated buffers for ADMM-based inversion algorithms.
 ///
@@ -346,7 +346,12 @@ pub fn fansi_ppm_to_rad(b0: f64, te: f64) -> f64 {
 /// FANSI's data weight from the magnitude, as in its in vivo example (script_invivo.m):
 /// `min(2*mask*mag/max(mag), 1)`.
 pub fn fansi_magnitude_weight(mask: &[u8], magnitude: &[f64]) -> Vec<f64> {
-    let mag_max = magnitude.iter().cloned().fold(0.0f64, f64::max);
+    fansi_magnitude_weight_by(mask, magnitude, magnitude.iter().cloned().fold(0.0f64, f64::max))
+}
+
+/// [`fansi_magnitude_weight`] with the scale `mag_max` given: `min(2*mask*mag/mag_max, 1)`, and
+/// 0 everywhere when `mag_max <= 0`.
+pub fn fansi_magnitude_weight_by(mask: &[u8], magnitude: &[f64], mag_max: f64) -> Vec<f64> {
     (0..mask.len())
         .map(|i| {
             if mask[i] == 0 || mag_max <= 0.0 {
@@ -356,6 +361,96 @@ pub fn fansi_magnitude_weight(mask: &[u8], magnitude: &[f64]) -> Vec<f64> {
             }
         })
         .collect()
+}
+
+/// The χ update's denominator, `eps + mu2*|K|^2 + mu1*EE2`. WH_nlTV.m and HDQSM.m add
+/// `eps = 1e-30`; nlTV.m and nlL1TV.m have none (`eps = 0`).
+pub(crate) fn fansi_chi_denominator(k: &[f64], ee2: &[f64], mu1: f64, mu2: f64, eps: f64) -> Vec<f64> {
+    k.iter().zip(ee2).map(|(&kk, &e)| eps + mu2 * kk * kk + mu1 * e).collect()
+}
+
+/// The first-order TV split of the FANSI-family solvers (nlTV.m, nlL1TV.m, WH_nlTV.m, HDQSM.m)
+/// on unit-spacing forward differences: the auxiliary `z` of the gradient, its multiplier `s`,
+/// and the χ update they feed.
+pub(crate) struct FansiTv {
+    ugrid: Grid,
+    z: [Vec<f64>; 3],
+    s: [Vec<f64>; 3],
+    g: [Vec<f64>; 3],
+    div: Vec<f64>,
+    fdiv: Vec<Complex64>,
+}
+
+impl FansiTv {
+    /// `z = s = 0` on a grid of `dims`.
+    pub(crate) fn new(dims: (usize, usize, usize)) -> Self {
+        let n = dims.0 * dims.1 * dims.2;
+        let zero = || [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+        Self {
+            ugrid: Grid::new(dims.0, dims.1, dims.2, 1.0, 1.0, 1.0),
+            z: zero(),
+            s: zero(),
+            g: zero(),
+            div: vec![0.0; n],
+            fdiv: vec![Complex64::new(0.0, 0.0); n],
+        }
+    }
+
+    /// Back to `z = s = 0`.
+    pub(crate) fn reset(&mut self) {
+        for v in self.z.iter_mut().chain(self.s.iter_mut()) {
+            v.fill(0.0);
+        }
+    }
+
+    /// `z = shrink(∇x + s, thr)`, `s = s + ∇x - z`.
+    pub(crate) fn update(&mut self, x: &[f64], thr: f64) {
+        let [gx, gy, gz] = &mut self.g;
+        fgrad_inplace(gx, gy, gz, x, &self.ugrid);
+        for ((z, s), g) in self.z.iter_mut().zip(self.s.iter_mut()).zip(&self.g) {
+            for i in 0..x.len() {
+                z[i] = shrink(g[i] + s[i], thr);
+                s[i] += g[i] - z[i];
+            }
+        }
+    }
+
+    /// The χ update, `ifft((mu1*sum_j conj(E_j).*fft(z_j - s_j) + mu2*K.*fft(r)) ./ den)`, in
+    /// place in `f`, which holds `r` on entry. `den` is [`fansi_chi_denominator`]'s.
+    ///
+    /// The gradient term is `-mu1*fft(bdiv(z - s))`: the adjoint of the crate's forward
+    /// difference `fgrad` is `-bdiv`, as in QSM.rs's own TV-ADMM; `+bdiv` fails to cancel
+    /// `mu1*∇ᵀ∇` at the fixed point, doubling the effective regularisation. Bins where
+    /// `den <= 1e-20` (the dipole null space: DC, and any bin where `K` and `EE2` both vanish)
+    /// are set to 0, as TV's `inv_a` guard does; dividing FFT round-off by about 0 would put a
+    /// large constant into χ.
+    pub(crate) fn chi_update(
+        &mut self,
+        fft_ws: &mut Fft3dWorkspace,
+        k: &[f64],
+        den: &[f64],
+        mu1: f64,
+        mu2: f64,
+        f: &mut [Complex64],
+    ) {
+        for (g, (z, s)) in self.g.iter_mut().zip(self.z.iter().zip(&self.s)) {
+            for i in 0..g.len() {
+                g[i] = z[i] - s[i];
+            }
+        }
+        let [gx, gy, gz] = &self.g;
+        bdiv_inplace(&mut self.div, gx, gy, gz, &self.ugrid);
+        for (c, &d) in self.fdiv.iter_mut().zip(&self.div) {
+            *c = Complex64::new(d, 0.0);
+        }
+        fft_ws.fft3d(&mut self.fdiv);
+        fft_ws.fft3d(f);
+        for i in 0..f.len() {
+            let num = -mu1 * self.fdiv[i] + mu2 * k[i] * f[i];
+            f[i] = if den[i] > 1e-20 { num / den[i] } else { Complex64::new(0.0, 0.0) };
+        }
+        fft_ws.ifft3d(f);
+    }
 }
 
 #[cfg(test)]
