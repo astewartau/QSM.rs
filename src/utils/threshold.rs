@@ -7,7 +7,8 @@
 /// Otsu's method for automatic threshold selection
 ///
 /// Finds the threshold that maximizes inter-class variance over a histogram spanning the data's
-/// own range (all values, zeros included), and returns the threshold at a bin edge. For MATLAB's
+/// own range (all values, zeros included), and returns the upper edge of the last background bin,
+/// so keeping the values above it keeps the foreground class Otsu's method chose. For MATLAB's
 /// `graythresh` on double data, which does not rescale, see [`graythresh`].
 ///
 /// # Arguments
@@ -77,8 +78,9 @@ pub fn otsu_threshold(data: &[f64], num_bins: usize) -> f64 {
         }
     }
 
-    // Convert bin to threshold value (bin edge)
-    min_val + optimal_threshold_bin as f64 * bin_width
+    // Bins 0..=t are the background class, so the threshold is the upper edge of bin t: callers
+    // keep values above it, and the background bin's voxels must not be among them.
+    min_val + (optimal_threshold_bin + 1) as f64 * bin_width
 }
 
 /// MATLAB's `graythresh` on double data: Otsu's threshold, in [0, 1].
@@ -190,6 +192,18 @@ mod tests {
         let threshold = otsu_threshold(&data, 256);
         assert!(threshold > 0.2 && threshold < 0.8,
             "Threshold {} should be between the two clusters", threshold);
+    }
+
+    /// Otsu's background class is bins 0..=t, so every value in bin t must be at or below the
+    /// threshold. Bins are 0.25 wide here; 0.1 shares bin 0 with the minimum.
+    #[test]
+    fn otsu_threshold_puts_the_whole_background_bin_below_it() {
+        let mut data = vec![0.0, 1.0];
+        data.extend([0.1; 10]);
+        data.extend([0.9; 10]);
+        let t = otsu_threshold(&data, 4);
+        assert_eq!(t, 0.25);
+        assert_eq!(data.iter().filter(|&&v| v > t).count(), 11);
     }
 
     #[test]
