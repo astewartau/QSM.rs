@@ -14,8 +14,9 @@
 # Needs numpy, nibabel and podman or docker (CONTAINER_ENGINE overrides; the regenerate-fixtures
 # workflow runs it in Actions).
 #
-# machine-dependent: the white-matter grid search is a float32 matrix product (BLAS), so a near
-# tie in its argmax can go either way on another CPU; the closed-form runs are exact.
+# machine-dependent: the white-matter runs use float32 BLAS (the grid search's matrix product), which
+# rounds differently on other CPUs: regenerated on GitHub's runners they differ from the committed
+# file by up to 4.3e-5 ppm (NRMSE up to 1.1e-4); the inputs and the closed-form run are identical.
 #
 # The case (24x24x12, B0 7 T, voxels 1 mm): a white-matter slab (x < 5) whose magnitude is the
 # hollow-cylinder signal of recon.py (θ varying along y, MWF along z) times a mesoscopic decay,
