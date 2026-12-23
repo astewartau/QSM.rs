@@ -24,7 +24,7 @@
 # matter with χ+ and |χ−| blobs, R2' = 137·B0/3·(χ+ + |χ−|) and a mono-exponential magnitude.
 # Gaussian noise (seeded) on the magnitude. Eight echoes, 4 to 39 ms (the white-matter branch
 # runs); the "short" runs give recon.py only the first five (4 to 24 ms, below its 30 ms span
-# gate), so it returns the closed form.
+# gate), so it returns the closed form, unless HCCHISEP_FORCE_WM=1 skips the gate.
 #
 # Layout (little-endian, column-major, every voxel): the mask (u8), χ_total (f32, ppm), R2'
 # (f32, Hz), the 8 echoes' magnitude (f32, echo by echo), then for each run in RUNS χ+ and |χ−|
@@ -41,6 +41,8 @@ RUNS = [
     ("drp_auto", 8, ["HCCHISEP_DRP=auto"]),
     ("drp_auto_drn0", 8, ["HCCHISEP_DRP=auto", "HCCHISEP_DRN=0"]),
     ("short", 5, []),
+    # The reference before db79def: self-calibrated Dr+, Dr− = 0, no gate.
+    ("short_old", 5, ["HCCHISEP_DRP=auto", "HCCHISEP_DRN=0", "HCCHISEP_FORCE_WM=1"]),
 ]
 
 DIMS = (24, 24, 12)

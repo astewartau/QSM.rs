@@ -26,8 +26,8 @@
 //!    (30 and 35 ms for `T2_M` = 10 ms). Otherwise the closed form is the result everywhere. The
 //!    reference measured this on its chisep-mc phantom (a simulated beat), decimating the echo
 //!    train: WM-vs-single-compartment separability AUC 0.57 at an 18 ms span, 0.58 at 24, 0.63
-//!    at 30 and 0.72–0.77 at 36 (`recon.py:273-279`). Its `HCCHISEP_FORCE_WM=1`, which skips the
-//!    gate, is a diagnostic and is not ported.
+//!    at 30 and 0.72–0.77 at 36 (`recon.py:273-279`). The reference's diagnostic `HCCHISEP_FORCE_WM=1`
+//!    (`recon.py:67-68, 572`) skips the gate; here it is [`HcChisepParams::force_wm_branch`].
 //! 4. **WM-likeness (beat) weighting** — a soft weight `w` from a hollow-cylinder
 //!    vs mono-exponential model-selection test on the magnitude decay, gated by
 //!    χ_total sign. Voxels whose magnitude shows the multi-compartment "beat" and
@@ -55,16 +55,19 @@
 //! but with an estimated R2' it spans 241–755 Hz/ppm on one dataset. With Dr− = 0, χ+ is read
 //! from R2' alone; with Dr− = Dr+ it averages R2'/Dr+ and χ_total, which the reference measured
 //! on its chisep-mc phantom as worse with the true R2' (mean MSPE 2.69 vs 0.78 for Dr− = 0) but
-//! better once R2' is estimated (1.94 vs 8.54) and when Dr+ is mis-specified. Self-calibration
-//! and Dr− = 0 are options, as in the reference.
+//! better once R2' is estimated (1.94 vs 8.54) and when Dr+ is mis-specified. Self-calibration,
+//! Dr− = 0 and skipping the gate are options, as in the reference; all three together
+//! (`self_calibrate_dr_pos`, [`HcChisepDrNeg::Zero`], `force_wm_branch`) are the reference before
+//! `db79def`.
 //!
 //! # Agreement with the reference
 //!
 //! `tests/hc_chisep_qsmci_parity.rs` compares this port with the reference container's own
 //! output (`tests/data/hc_chisep_qsmci_small.py`) on a 24×24×12 synthetic case at 7 T with a
-//! white-matter slab, at the defaults, `HCCHISEP_DRN=0`, `HCCHISEP_DRP=auto`, both, and an echo
-//! train below the gate. The closed form agrees to float32 rounding (NRMSE 4e-8 χ+, 1e-7 |χ−|).
-//! With the white-matter branch, NRMSE is 5–7e-4 (χ+) and 1.1–1.5e-3 (|χ−|), at most 2.2e-4
+//! white-matter slab, at the defaults, `HCCHISEP_DRN=0`, `HCCHISEP_DRP=auto`, both, an echo
+//! train below the gate, and that echo train with all three options of the reference before
+//! `db79def` (`DRP=auto DRN=0 FORCE_WM=1`). The closed form agrees to float32 rounding (NRMSE 4e-8 χ+, 1e-7 |χ−|).
+//! With the white-matter branch, NRMSE is 4–7e-4 (χ+) and 0.8–1.5e-3 (|χ−|), at most 2.2e-4
 //! ppm in a voxel: the reference works in float32 (inputs, filters and the grid search's matrix
 //! product) and this port in f64. The same `recon.py` switched to float64 agrees with this port
 //! to NRMSE 3e-8.
@@ -173,6 +176,12 @@ pub struct HcChisepParams {
     /// R2' bin width in Hz for the anchored grid search. Default 0.25, the reference's
     /// `AnchoredFitter.fit` default `bin_hz=0.25` (`recon.py:209`).
     pub bin_hz: f64,
+    /// Run the white-matter branch even when the echo train is below the protocol gate
+    /// (module docs, stage 3). Default `false`, the reference's default; `true` is its
+    /// `HCCHISEP_FORCE_WM=1` (`recon.py:67-68, 572`), which it calls diagnostic only, because on
+    /// a short echo train the model-selection statistic cannot tell a myelin beat from static
+    /// dephasing.
+    pub force_wm_branch: bool,
 }
 
 impl Default for HcChisepParams {
@@ -184,6 +193,7 @@ impl Default for HcChisepParams {
             self_calibrate_dr_pos: false,
             dr_neg: HcChisepDrNeg::SameAsDrPos,
             bin_hz: 0.25,
+            force_wm_branch: false,
         }
     }
 }
@@ -296,7 +306,7 @@ pub fn hc_chisep(
 
     // --- Stage 3: protocol gate (recon.py:570-579) --------------------------
     // An echo train that cannot resolve the myelin-water pool gets the closed form everywhere.
-    if !protocol_supports_beat(echo_times) {
+    if !params.force_wm_branch && !protocol_supports_beat(echo_times) {
         return finish(&cf_pos, &cf_neg, mask, n);
     }
 
@@ -1164,6 +1174,19 @@ mod tests {
             assert!((pos[i] - p).abs() < 1e-12, "χ+ at {i}: {} vs {p}", pos[i]);
             assert!((neg[i] + (p - chi[i]).max(0.0)).abs() < 1e-12, "χ− at {i}");
         }
+    }
+
+    /// `force_wm_branch` skips the gate: the same short echo train runs every stage.
+    #[test]
+    fn force_wm_branch_skips_the_gate() {
+        let tes = [0.004, 0.012, 0.020, 0.028];
+        let dims = (12, 12, 12);
+        let (chi, r2p, mag, _se, mask) = synth_phantom(dims, 6, 7.0, &tes, &[]);
+        let grid = Grid::new(dims.0, dims.1, dims.2, 1.0, 1.0, 1.0);
+        let params = HcChisepParams { b0: 7.0, force_wm_branch: true, ..Default::default() };
+        let mut stages = 0;
+        hc_chisep(&chi, &r2p, &mag, &tes, None, &mask, &grid, &params, |i, _| stages = i);
+        assert_eq!(stages, 5, "the white-matter branch ran");
     }
 
     #[test]
