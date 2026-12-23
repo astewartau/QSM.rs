@@ -4101,3 +4101,238 @@ fn test_pipeline_two_pass() {
     // single pass on correlation (0.44 vs 0.54) while lowering the calcification streak metric.
     assert!(res.correlation > 0.35, "two-pass correlation too low: {}", res.correlation);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Measurement only (branch chore/measure-otsu-default-mask, not for merge): QSMxT's default mask
+// and default pipeline with Otsu's threshold at the lower edge of bin t (main's) and at its upper
+// edge (the corrected threshold), on the simulated head and, when QSM_OTSU_EXAMPLE_DIR names it,
+// on QSMxT's example scan.
+// ---------------------------------------------------------------------------------------------
+
+/// Otsu's threshold both ways: `(min + t·w, min + (t+1)·w)`, main's formula and the corrected
+/// one. The search is a copy of `utils::otsu_threshold`; the caller checks the first against it.
+fn otsu_both_edges(data: &[f64], num_bins: usize) -> (f64, f64) {
+    let min_val = data.iter().fold(f64::MAX, |a, &b| a.min(b));
+    let max_val = data.iter().fold(f64::MIN, |a, &b| a.max(b));
+    let bin_width = (max_val - min_val) / num_bins as f64;
+    let mut histogram = vec![0usize; num_bins];
+    for &v in data {
+        let bin = (((v - min_val) / bin_width).floor() as usize).min(num_bins - 1);
+        histogram[bin] += 1;
+    }
+    let total = data.len() as f64;
+    let sum_total: f64 = histogram.iter().enumerate().map(|(i, &c)| i as f64 * c as f64).sum();
+    let (mut sum_b, mut w_b, mut max_var, mut t_opt) = (0.0, 0.0, 0.0, 0usize);
+    for (t, &count) in histogram.iter().enumerate() {
+        w_b += count as f64;
+        if w_b == 0.0 {
+            continue;
+        }
+        let w_f = total - w_b;
+        if w_f == 0.0 {
+            break;
+        }
+        sum_b += t as f64 * count as f64;
+        let var = w_b * w_f * (sum_b / w_b - (sum_total - sum_b) / w_f).powi(2);
+        if var > max_var {
+            max_var = var;
+            t_opt = t;
+        }
+    }
+    (min_val + t_opt as f64 * bin_width, min_val + (t_opt + 1) as f64 * bin_width)
+}
+
+/// One scan for [`otsu_default_mask_case`].
+struct OtsuScan {
+    label: &'static str,
+    phases: Vec<Vec<f64>>,
+    mags: Vec<Vec<f64>>,
+    meta: pipeline::ScanMetadata,
+    /// The phantom's mask, or the mask supplied with the scan.
+    ref_mask: Vec<u8>,
+    /// The true χ (simulated head only).
+    truth: Option<Vec<f64>>,
+}
+
+/// QSMxT's example scan from the folder `QSM_OTSU_EXAMPLE_DIR` names (`phase.nii.gz` and
+/// `magnitude.nii.gz`, 4D; `mask.nii.gz`; `params.json` with `TE` in s, `B0`, `B0_dir`).
+fn load_otsu_example(dir: &str) -> OtsuScan {
+    let read = |f: &str| std::fs::read(format!("{dir}/{f}")).unwrap_or_else(|e| panic!("{dir}/{f}: {e}"));
+    let (phase, pd, vs, affine) = qsm_core::io::load_nifti_4d(&read("phase.nii.gz")).expect("phase");
+    let (mag, md, _, _) = qsm_core::io::load_nifti_4d(&read("magnitude.nii.gz")).expect("magnitude");
+    assert_eq!(pd, md, "phase and magnitude grids differ");
+    let mask = qsm_core::io::load_nifti(&read("mask.nii.gz")).expect("mask");
+    let params: serde_json::Value = serde_json::from_slice(&read("params.json")).expect("params.json");
+    let echo_times: Vec<f64> = params["TE"].as_array().expect("TE").iter().map(|v| v.as_f64().unwrap()).collect();
+    let b0 = params["B0"].as_f64().expect("B0");
+    let bd: Vec<f64> = params["B0_dir"].as_array().expect("B0_dir").iter().map(|v| v.as_f64().unwrap()).collect();
+    let (nx, ny, nz, ne) = pd;
+    let n = nx * ny * nz;
+    assert_eq!(ne, echo_times.len(), "echo count differs from params.json");
+    let split = |v: &[f64]| (0..ne).map(|e| v[e * n..(e + 1) * n].to_vec()).collect::<Vec<_>>();
+    OtsuScan {
+        label: "example",
+        phases: split(&phase),
+        mags: split(&mag),
+        meta: pipeline::ScanMetadata {
+            dims: (nx, ny, nz),
+            voxel_size: vs,
+            echo_times,
+            field_strength: b0,
+            b0_direction: (bd[0], bd[1], bd[2]),
+            slice_geometry: None,
+            affine: Some(affine),
+        },
+        ref_mask: mask.data.iter().map(|&v| u8::from(v > 0.5)).collect(),
+        truth: None,
+    }
+}
+
+fn otsu_count(m: &[u8]) -> usize {
+    m.iter().filter(|&&v| v != 0).count()
+}
+
+/// RMS and max |a - b| over the voxels `sel` marks, and their number.
+fn otsu_diff(a: &[f64], b: &[f64], sel: impl Fn(usize) -> bool) -> (f64, f64, usize) {
+    let (mut ss, mut mx, mut n) = (0.0, 0.0f64, 0usize);
+    for i in 0..a.len() {
+        if sel(i) {
+            let d = (a[i] - b[i]).abs();
+            ss += d * d;
+            mx = mx.max(d);
+            n += 1;
+        }
+    }
+    ((ss / n.max(1) as f64).sqrt(), mx, n)
+}
+
+/// Prints `OTSU:` lines for one scan: the threshold both ways; the default mask
+/// (`MaskingConfig::default`: makehomogeneous on each echo, ROMEO phase quality, threshold, dilate
+/// 1, fill holes, erode 1) at each, as `Fixed` thresholds through `run_masking` (the `Fixed` and
+/// `Otsu` paths of `apply_mask_ops` both keep `v > threshold`); the two-pass reliable mask
+/// (`default_reliable_sections`) at each; then QSMxT's default reconstruction (QSM.rs's default
+/// field mapping: MCPC-3D-S, ROMEO, phase-SNR-weighted B0; V-SHARP; iLSQR; mean referencing over
+/// the final mask) with each mask, and how far the two χ maps differ.
+fn otsu_default_mask_case(scan: &OtsuScan) {
+    use pipeline::{MaskOp, MaskThresholdMethod};
+    let tag = scan.label;
+    let meta = &scan.meta;
+    let grid = meta.grid();
+    let n = scan.ref_mask.len();
+    println!("OTSU: {tag}, dims {:?}, voxel {:?}, TE {:?}, B0 {}, reference mask {} voxels",
+        meta.dims, meta.voxel_size, meta.echo_times, meta.field_strength, otsu_count(&scan.ref_mask));
+
+    // Masking reads every echo's magnitude corrected for inhomogeneity (the default is on).
+    let defaults = pipeline::MaskingConfig::default();
+    assert!(matches!(defaults.inhomogeneity_correction, pipeline::InhomogeneityCorrection::Makehomogeneous));
+    let corrected: Vec<Vec<f64>> = scan.mags.iter()
+        .map(|m| makehomogeneous(m, &grid, defaults.homogeneity_sigma_mm, defaults.homogeneity_nbox).expect("makehomogeneous"))
+        .collect();
+    let phases: Vec<&[f64]> = scan.phases.iter().map(|p| p.as_slice()).collect();
+    let cmags: Vec<&[f64]> = corrected.iter().map(|m| m.as_slice()).collect();
+    let mags: Vec<&[f64]> = scan.mags.iter().map(|m| m.as_slice()).collect();
+
+    let section = defaults.sections[0].clone();
+    let quality = pipeline::resolve_masking_input(section.input, &phases, &cmags, meta).expect("phase quality");
+    let (t_old, t_new) = otsu_both_edges(&quality, 256);
+    assert_eq!(t_old, qsm_core::utils::otsu_threshold(&quality, 256), "the copied Otsu search differs from main's");
+    let between = quality.iter().filter(|&&v| v > t_old && v <= t_new).count();
+    println!("OTSU: {tag}, threshold old {t_old:.6}, corrected {t_new:.6}, bin width {:.6}, quality voxels in (old, corrected] {between}",
+        t_new - t_old);
+
+    let with_threshold = |sections: &[pipeline::MaskSection], t: f64| -> Vec<u8> {
+        let fixed: Vec<pipeline::MaskSection> = sections.iter().map(|s| pipeline::MaskSection {
+            generator: MaskOp::Threshold { method: MaskThresholdMethod::Fixed, value: Some(t) },
+            ..s.clone()
+        }).collect();
+        pipeline::run_masking(&fixed, &phases, &cmags, meta).expect("run_masking")
+    };
+    let main_sections = defaults.sections.clone();
+    let m_old = with_threshold(&main_sections, t_old);
+    let m_new = with_threshold(&main_sections, t_new);
+    let m_otsu = pipeline::run_masking(&main_sections, &phases, &cmags, meta).expect("run_masking Otsu");
+    assert_eq!(m_otsu, m_old, "Fixed at main's Otsu value should reproduce main's Otsu mask");
+    let added = (0..n).filter(|&i| m_new[i] != 0 && m_old[i] == 0).count();
+    let removed = (0..n).filter(|&i| m_new[i] == 0 && m_old[i] != 0).count();
+    println!("OTSU: {tag}, default mask voxels old {}, corrected {}, added {added}, removed {removed}, Dice old-corrected {:.6}",
+        otsu_count(&m_old), otsu_count(&m_new), common::dice_coefficient(&m_new, &m_old));
+    println!("OTSU: {tag}, Dice vs reference mask: old {:.6}, corrected {:.6}",
+        common::dice_coefficient(&m_old, &scan.ref_mask), common::dice_coefficient(&m_new, &scan.ref_mask));
+
+    let reliable = pipeline::default_reliable_sections();
+    let r_old = with_threshold(&reliable, t_old);
+    let r_new = with_threshold(&reliable, t_new);
+    let r_old_in = pipeline::restrict_reliable_mask(&r_old, &m_old).expect("restrict");
+    let r_new_in = pipeline::restrict_reliable_mask(&r_new, &m_new).expect("restrict");
+    println!("OTSU: {tag}, reliable mask voxels old {}, corrected {}, removed {}; within its default mask old {}, corrected {}",
+        otsu_count(&r_old), otsu_count(&r_new),
+        (0..n).filter(|&i| r_old[i] != 0 && r_new[i] == 0).count(),
+        otsu_count(&r_old_in), otsu_count(&r_new_in));
+
+    // QSMxT's defaults: background removal on the field map's valid mask, iLSQR on V-SHARP's
+    // eroded mask, mean referencing over that mask.
+    let reconstruct = |mask: &[u8]| -> (Vec<f64>, Vec<u8>) {
+        let t = Instant::now();
+        let fm = pipeline::run_field_mapping(&phases, Some(&mags), mask, meta, &pipeline::FieldMappingConfig::default(), &mut |_, _| {})
+            .expect("run_field_mapping");
+        let bg = pipeline::run_bg_removal(&fm.b0_field_ppm, &fm.valid_mask, meta, &pipeline::BgRemovalConfig::default(), None, &mut |_, _| {})
+            .expect("run_bg_removal");
+        let inv = pipeline::InversionConfig { algorithm: pipeline::InversionAlgorithm::Ilsqr, ..Default::default() };
+        let chi = pipeline::run_dipole_inversion(&bg.local_field_ppm, &bg.eroded_mask, meta, &inv, None, &mut |_, _| {})
+            .expect("run_dipole_inversion");
+        let chi = pipeline::apply_reference(&chi, &bg.eroded_mask, pipeline::QsmReference::Mean);
+        println!("[INFO] {tag}: reconstruction in {:.1?}", t.elapsed());
+        (chi, bg.eroded_mask)
+    };
+    assert!(matches!(pipeline::BgRemovalConfig::default().algorithm, pipeline::BgRemovalAlgorithm::Vsharp));
+    let (chi_old, f_old) = reconstruct(&m_old);
+    let (chi_new, f_new) = reconstruct(&m_new);
+    println!("OTSU: {tag}, final (V-SHARP eroded) mask voxels old {}, corrected {}, Dice {:.6}",
+        otsu_count(&f_old), otsu_count(&f_new), common::dice_coefficient(&f_new, &f_old));
+
+    if let Some(truth) = &scan.truth {
+        let both: Vec<u8> = (0..n).map(|i| f_old[i] & f_new[i] & scan.ref_mask[i]).collect();
+        for (name, chi) in [("old", &chi_old), ("corrected", &chi_new)] {
+            let (nrmse, _) = common::nrmse_challenge(chi, truth, &scan.ref_mask);
+            let x = common::xsim(chi, truth, &scan.ref_mask, meta.dims);
+            let (nrmse_b, _) = common::nrmse_challenge(chi, truth, &both);
+            let x_b = common::xsim(chi, truth, &both, meta.dims);
+            println!("OTSU: {tag}, chi {name}: in phantom mask NRMSE {nrmse:.3}%, XSIM {x:.4}; in both final masks NRMSE {nrmse_b:.3}%, XSIM {x_b:.4}");
+        }
+    }
+    let (rms, mx, cnt) = otsu_diff(&chi_old, &chi_new, |i| f_old[i] != 0 && f_new[i] != 0);
+    println!("OTSU: {tag}, delta chi in both final masks ({cnt} voxels): RMS {rms:.6} ppm, max {mx:.6} ppm");
+    let (rms, mx, cnt) = otsu_diff(&chi_old, &chi_new, |i| f_old[i] != 0 && f_new[i] == 0);
+    println!("OTSU: {tag}, chi in the old final mask only ({cnt} voxels): RMS {rms:.6} ppm, max {mx:.6} ppm");
+    let (rms, mx, cnt) = otsu_diff(&chi_old, &chi_new, |i| f_old[i] == 0 && f_new[i] != 0);
+    println!("OTSU: {tag}, chi in the corrected final mask only ({cnt} voxels): RMS {rms:.6} ppm, max {mx:.6} ppm");
+    let sel: Vec<u8> = (0..n).map(|i| f_old[i] & f_new[i]).collect();
+    let mean_shift = (0..n).filter(|&i| sel[i] != 0).map(|i| chi_new[i] - chi_old[i]).sum::<f64>() / otsu_count(&sel).max(1) as f64;
+    println!("OTSU: {tag}, mean of (corrected - old) in both final masks: {mean_shift:.6} ppm (the referencing offset)");
+}
+
+/// The measurement on the simulated head (CI), and on QSMxT's example scan when
+/// `QSM_OTSU_EXAMPLE_DIR` names its `inputs` folder (local runs).
+#[test]
+#[ignore]
+fn test_otsu_default_mask_measurement() {
+    match TestData::load() {
+        Ok(data) => {
+            let scan = OtsuScan {
+                label: "phantom",
+                meta: scan_metadata(&data, None),
+                phases: data.phase_echoes,
+                mags: data.mag_echoes,
+                ref_mask: data.mask,
+                truth: Some(data.chi),
+            };
+            otsu_default_mask_case(&scan);
+        }
+        Err(e) => common::skip_for_missing_data(&format!("otsu measurement: {e}")),
+    }
+    if let Ok(dir) = std::env::var("QSM_OTSU_EXAMPLE_DIR") {
+        otsu_default_mask_case(&load_otsu_example(&dir));
+    } else {
+        println!("QSM_OTSU_EXAMPLE_DIR unset: example scan skipped");
+    }
+}
