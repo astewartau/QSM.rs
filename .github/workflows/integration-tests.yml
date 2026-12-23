@@ -297,7 +297,7 @@ jobs:
                 output_all; exit 0 ;;
               # ops.rs holds the shared math helpers (shrink/vec_norm/...) used
               # across the algorithms, so a change there can affect any result.
-              src/utils/gradient.rs|src/utils/padding.rs|src/utils/simd_ops.rs|src/utils/ops.rs)
+              src/utils/gradient.rs|src/utils/padding.rs|src/utils/ops.rs)
                 echo "Core util changed: $file → all tests"
                 output_all; exit 0 ;;
               # Shared test helpers (or dependency/build changes) affect every

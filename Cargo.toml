@@ -17,7 +17,6 @@ crate-type = ["rlib"]
 default = []
 # (with `onnx`, also multithreads tract's matrix kernels — see `models::onnx`)
 parallel = ["rayon", "tract-linalg?/multithread-mm"]
-simd = ["wide"]
 # Derives Serialize on the *Params structs (off by default — they are not
 # serde config types). Used only by downstream tests to introspect field names
 # and verify the qsmxt-config wrapper layer covers every parameter.
@@ -74,7 +73,6 @@ bytemuck = "1.24"
 rayon = { version = "1", optional = true }
 
 # SIMD acceleration (optional)
-wide = { version = "0.7", optional = true }
 
 # 2D Delaunay triangulation for curvature calculation
 delaunator = "1.0"

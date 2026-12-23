@@ -3,7 +3,7 @@
 
 unit-tests.yml runs tests/wasm_pipeline.rs on wasm32 four times: once in the plain build (the
 `classical` shard, which every Rust change runs) and three times in the deep-learning build
-(`onnx simd`), split by test name into the shards `stages`, `masking` and `segmentation`. This
+(`onnx`), split by test name into the shards `stages`, `masking` and `segmentation`. This
 script decides which of those three a set of changed files needs.
 
 How a file is classified, first match wins:
@@ -23,16 +23,15 @@ How a file is classified, first match wins:
    config defaults) runs the same in both builds, and the classical shard runs it.
 4. CLASSICAL: src files no deep-learning shard reaches. No shard: the classical shard runs the
    same stage tests on them in the plain build. What the deep-learning build adds is the
-   networks, the code they call, and the `onnx`/`simd` feature code, all of which is in 3.
+   networks, the code they call, and the `onnx` feature code, all of which is in 3.
 5. Anything else under src/ (a new file, most likely) is unclassified and runs every shard.
    Files outside src/ that are not ALWAYS cannot reach the wasm build and run nothing.
 
 `check` keeps the lists honest, and fails CI when they are not: every listed file exists, no
 CLASSICAL file is reachable from a network, every NEUTRAL file is declarations only, and every
-file that uses the model machinery (`crate::models`, `tract`, `feature = "onnx"` or
-`feature = "simd"`) is a ROOTS or WIRING file or reached from one. The last one is what stops a
-new network wrapper that nobody listed from skipping the shards: listed as CLASSICAL or left out
-of ROOTS, it fails here.
+file that uses the model machinery (`crate::models`, `tract` or `feature = "onnx"`) is a ROOTS or
+WIRING file or reached from one. The last one is what stops a new network wrapper that nobody
+listed from skipping the shards: listed as CLASSICAL or left out of ROOTS, it fails here.
 
 Usage:
   wasm_dl_shards.py select FILE...       selection for these changed paths (a dry run)
@@ -115,9 +114,6 @@ ROOTS = {
         "src/utils/r2primenet.rs",
         "src/separation/susep_net.rs",
         "src/separation/chisepnet.rs",
-        # The `simd` feature is only on in the deep-learning build, and this shard also runs the
-        # classical stage tests in it, so it is the only place the SIMD paths run on wasm32.
-        "src/utils/simd_ops.rs",
     ],
     # dl_mask_*: HD-BET, RS2-Net, MindGrab through run_masking.
     "masking": _EVERY + [
@@ -659,12 +655,12 @@ def check(crate=None):
         m = re.search(r"\b(fn|struct|enum|impl|trait|const|static|union|type|macro_rules!)\b", body)
         if m:
             errors.append(f"{f} is NEUTRAL but defines something ({m.group(1)}); classify it instead")
-    machinery = re.compile(r"crate\s*::\s*models\b|\btract_|feature\s*=\s*\"(onnx|simd)\"")
+    machinery = re.compile(r"crate\s*::\s*models\b|\btract_|feature\s*=\s*\"onnx\"")
     for f in crate.files:
         if f in dl or f in NEUTRAL:
             continue
         if machinery.search(crate.text[f]):
-            errors.append(f"{f} uses the model machinery (crate::models, tract, or the onnx/simd features) "
+            errors.append(f"{f} uses the model machinery (crate::models, tract, or the onnx feature) "
                           "but no deep-learning shard reaches it: add it to ROOTS or WIRING")
     unclassified = [f for f in crate.files if f not in listed and f not in dl]
     return errors, unclassified, reach

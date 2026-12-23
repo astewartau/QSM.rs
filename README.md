@@ -26,7 +26,6 @@ qsm-core = { git = "https://github.com/astewartau/QSM.rs" }
 | Feature | Enables |
 |---------|---------|
 | `parallel` | Rayon multi-threading (and multithreaded ONNX kernels with `onnx`) |
-| `simd` | SIMD-accelerated inner loops via `wide` |
 | `onnx` | Deep-learning methods, run through the pure-Rust `tract` engine (native and WASM) |
 | `download` | Native download and SHA-256-checked caching of model weights (see `qsm_core::models`) |
 | `introspection` | `Serialize` on the `*Params` structs, for tooling that inspects parameter names |

@@ -63,7 +63,6 @@
 //! ## Feature Flags
 //!
 //! - **`parallel`** — enables [Rayon](https://docs.rs/rayon)-based multi-threading for FFT and iterative solvers
-//! - **`simd`** — enables SIMD acceleration via the [`wide`](https://docs.rs/wide) crate
 //!
 //! ## Algorithms
 //!

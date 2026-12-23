@@ -194,7 +194,7 @@ jobs:
   # platform", and one put on BFRnet's path fails `dl_bfr_bfrnet` the same way.
   #
   # Two builds: the plain one a classical-only host makes, and the one with the deep-learning
-  # stack (`onnx`, plus `simd`), which on wasm32 needs SIMD128 (see `src/models/onnx.rs`).
+  # stack (`onnx`), which on wasm32 needs SIMD128 (see `src/models/onnx.rs`).
   # Release builds, because an unoptimised wasm build of the inversions is slow under Node. The
   # deep-learning build is split three ways by test name so no one job runs every network; the
   # three share one cargo cache. Each shard fetches only the weights its cases read.
@@ -203,7 +203,7 @@ jobs:
   # their networks can reach (scripts/wasm_dl_shards.py). Each shard's test filter and weights
   # are in the "Shard settings" step.
   wasm:
-    name: wasm32 (${{ matrix.shard == 'classical' && 'classical' || format('onnx simd, {0}', matrix.shard) }})
+    name: wasm32 (${{ matrix.shard == 'classical' && 'classical' || format('onnx, {0}', matrix.shard) }})
     if: inputs.wasm_shards != '[]'
     runs-on: ubuntu-latest
     strategy:
@@ -226,13 +226,13 @@ jobs:
               features=""; cache=classical; filter=""; models="" ;;
             # The stages, and the networks that stand in for one: BFR, inversion, separation.
             stages)
-              features="onnx simd"; cache=onnx-simd; filter="--skip dl_mask --skip dl_seg"
+              features="onnx"; cache=onnx; filter="--skip dl_mask --skip dl_seg"
               models="bfrnet iqfm xqsm qsmnet qsmnet-plus qsmnetme qsmgan lpcnn ir2qsm modl-qsm autoqsm nextqsm"
               models="$models iqsm iqsm-plus r2primenet susep-net chi-sepnet" ;;
             masking)
-              features="onnx simd"; cache=onnx-simd; filter="dl_mask"; models="hd-bet rs2-net" ;;
+              features="onnx"; cache=onnx; filter="dl_mask"; models="hd-bet rs2-net" ;;
             segmentation)
-              features="onnx simd"; cache=onnx-simd; filter="dl_seg"; models="synthseg synthseg-2.0" ;;
+              features="onnx"; cache=onnx; filter="dl_seg"; models="synthseg synthseg-2.0" ;;
             *)
               echo "::error::unknown wasm32 shard '$SHARD'"; exit 1 ;;
           esac
