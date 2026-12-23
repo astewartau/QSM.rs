@@ -190,4 +190,25 @@ fn test_hc_chisep_qsmci() {
     save_center_slices(&dia_mag, &ph.mask, ph.dims, "relaxchisep_hcchisep_dia");
 
     assert_chisep_separated("HC-ChiSep", &chi_pos, &dia_mag, &ph.gt_para, &ph.gt_dia, &ph.mask, 0.4, 0.4);
+
+    // An extra row at the phantom generator's relaxivity: qsm-forward makes this phantom's R2'
+    // with 137 Hz/ppm at every field (qsm_forward.py:136, `generate_bids(dr=DR_KERNEL)`), while
+    // HC-ChiSep's default Dr+ is 137·B0/3 (319.7 Hz/ppm at this phantom's 7 T). The row above is
+    // the default; this one separates the method from that mismatch.
+    let gen_params = HcChisepParams { dr_pos_3t: 137.0 * 3.0 / ph.b0, ..params };
+    let (gen_pos, gen_neg, _) = hc_chisep(
+        &ph.chi_total,
+        &ph.r2prime,
+        &ph.mag_voxel_major,
+        &ph.tes,
+        ph.se_mag_voxel_major.as_deref(),
+        &ph.mask,
+        &ph.grid,
+        &gen_params,
+        |_, _| {},
+    );
+    let gen_dia: Vec<f64> = gen_neg.iter().map(|&v| -v).collect();
+    println!("[RESULT] hc_chisep at the generator's Dr+ (137 Hz/ppm):");
+    chisep_score("HC-ChiSep Dr+ 137 χ+", &gen_pos, &ph.gt_para, &ph.mask, ph.dims, secs);
+    chisep_score("HC-ChiSep Dr+ 137 χ−", &gen_dia, &ph.gt_dia, &ph.mask, ph.dims, secs);
 }
